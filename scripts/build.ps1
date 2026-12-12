@@ -5,7 +5,7 @@ $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $nbitcoinUrl = 'https://github.com/Kukks/NBitcoin.git'
-$nbitcoinCommit = '6c5e3a6a24d99ec3953e73102ad9892f097cba71'
+$nbitcoinCommit = 'c858c375a6c806da63beac4cdeedbece12caa627'
 $dependency = Join-Path $repoRoot '.deps/NBitcoin'
 
 if (-not (Test-Path -LiteralPath (Join-Path $dependency '.git'))) {
@@ -14,14 +14,18 @@ if (-not (Test-Path -LiteralPath (Join-Path $dependency '.git'))) {
     git -C $dependency remote add origin $nbitcoinUrl
 }
 
+if (git -C $dependency status --porcelain) {
+    throw 'The NBitcoin checkout contains local changes. Keep it clean for the pinned build.'
+}
+
 $PSNativeCommandUseErrorActionPreference = $false
 git -C $dependency cat-file -e "$nbitcoinCommit^{commit}" 2>$null
 $PSNativeCommandUseErrorActionPreference = $true
 if ($LASTEXITCODE -ne 0) {
     git -C $dependency fetch --depth 1 $nbitcoinUrl $nbitcoinCommit
-    git -C $dependency checkout --detach $nbitcoinCommit
 }
 
+git -C $dependency checkout --detach $nbitcoinCommit
 $dependencyHead = git -C $dependency rev-parse HEAD
 if ($dependencyHead -ne $nbitcoinCommit -or (git -C $dependency status --porcelain)) {
     throw 'The NBitcoin checkout must be clean and at the pinned commit.'

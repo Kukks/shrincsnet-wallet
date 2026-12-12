@@ -3,6 +3,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using NBitcoin;
 using NBitcoin.Crypto;
+using NBitcoin.Policy;
 
 namespace Wallet.Wasm;
 
@@ -11,6 +12,10 @@ internal static class WalletApi
     internal const int MaxInputs = 50;
     private const long MaxMoney = 2_100_000_000_000_000;
     private const int StandardMaxVsize = 100_000;
+    private const int MaxPsbtLength = 1_000_000;
+    internal const ScriptVerify ValidationFlags = ScriptVerify.ShrincsnetHashcover;
+
+    private enum PaymentAction { Quote, Sign, ExportPsbt, ImportPsbt }
     private static SignetKeys? active;
 
     public static string Invoke(string json)
@@ -28,8 +33,13 @@ internal static class WalletApi
                 "restore" => Restore(ReadString(request, "words", 320)),
                 "lock" => Lock(),
                 "addresses" => Addresses(RequireWallet(), request),
-                "quote" => Payment(RequireWallet(), request, false),
-                "sign" => Payment(RequireWallet(), request, true),
+                "watch" => Watch(RequireWallet()),
+                "tree" => Tree(RequireWallet(), request),
+                "inspect" => Inspect(request),
+                "quote" => Payment(RequireWallet(), request, PaymentAction.Quote),
+                "sign" => Payment(RequireWallet(), request, PaymentAction.Sign),
+                "exportPsbt" => Payment(RequireWallet(), request, PaymentAction.ExportPsbt),
+                "importPsbt" => Payment(RequireWallet(), request, PaymentAction.ImportPsbt),
                 _ => throw new WalletInputException("Unsupported wallet action.")
             };
         }
@@ -101,7 +111,26 @@ internal static class WalletApi
         return new(true, Addresses: addresses);
     }
 
-    private static WalletReply Payment(SignetKeys keys, JsonElement request, bool sign)
+    private static WalletReply Watch(SignetKeys keys) =>
+        new(true, ReceiveDescriptor: keys.WatchDescriptor(0), ChangeDescriptor: keys.WatchDescriptor(1));
+
+    private static WalletReply Tree(SignetKeys keys, JsonElement request)
+    {
+        uint branch = (uint)ReadInteger(request, "branch", 0, 1);
+        uint index = (uint)ReadInteger(request, "index", 0, SignetKeys.MaxIndex);
+        return keys.Output(branch, index).DescribeTree(branch, index);
+    }
+
+    private static WalletReply Inspect(JsonElement request)
+    {
+        string hex = ReadString(request, "hex", 8_000_000);
+        if (!Transaction.TryParse(hex, Bitcoin.Instance.Shrincsnet, out var tx) ||
+            !tx.ToHex().Equals(hex, StringComparison.OrdinalIgnoreCase))
+            throw new WalletInputException("Could not read the raw transaction.");
+        return WalletInspection.TransactionDetails(tx, request);
+    }
+
+    private static WalletReply Payment(SignetKeys keys, JsonElement request, PaymentAction action)
     {
         string address = ReadString(request, "address", 90);
         Script recipient = Destination(address);
@@ -123,22 +152,50 @@ internal static class WalletApi
         var plan = Plan(keys, recipient, changeScript, amount, coins, rate, usePq);
         string? hex = null;
         string? txid = null;
-        if (sign)
+        string? psbt = null;
+        string[]? prevoutScripts = null;
+        if (action != PaymentAction.Quote)
         {
-            Sign(keys, plan.Transaction, plan.Selected, usePq);
-            int finalSize = plan.Transaction.GetVirtualSize();
-            if (finalSize != plan.Vsize || finalSize > StandardMaxVsize ||
-                plan.Transaction.Check() != TransactionCheckResult.Success ||
-                plan.Fee < finalSize * rate ||
-                plan.Total - plan.Transaction.TotalOut.Satoshi != plan.Fee)
-                throw new CryptographicException("Final transaction failed wallet checks.");
-            hex = plan.Transaction.ToHex();
-            txid = plan.Transaction.GetHash().ToString();
+            var outputs = plan.Selected.Select(coin => keys.Output(coin.Branch, coin.Index)).ToArray();
+            TxOut[] prevouts = ResolvePrevouts(plan.Selected, outputs);
+            var unsigned = plan.Transaction;
+            unsigned.RemoveSignatures();
+            var proposal = unsigned.CreatePSBT(Bitcoin.Instance.Shrincsnet);
+            var paths = outputs.Select(output => output.GetSpendPath(usePq)).ToArray();
+            for (int i = 0; i < paths.Length; i++)
+            {
+                proposal.Inputs[i].WitnessUtxo = prevouts[i];
+                proposal.Inputs[i].AddHashcoverPath(paths[i]);
+            }
+
+            if (action != PaymentAction.ExportPsbt)
+            {
+                if (action == PaymentAction.Sign)
+                    Sign(keys, proposal, plan.Selected, paths, usePq);
+                else
+                    ImportSignatures(ReadString(request, "psbt", MaxPsbtLength), proposal, outputs, paths, prevouts, usePq);
+                var transaction = proposal.ExtractHashcoverTransaction(ValidationFlags);
+                int finalSize = transaction.GetVirtualSize();
+                if (finalSize != plan.Vsize || finalSize > StandardMaxVsize ||
+                    transaction.Check() != TransactionCheckResult.Success ||
+                    plan.Fee < finalSize * rate ||
+                    plan.Total - transaction.TotalOut.Satoshi != plan.Fee)
+                    throw new CryptographicException("Final transaction failed wallet checks.");
+                for (int i = 0; i < prevouts.Length; i++)
+                {
+                    if (!HashcoverWitnessPolicy.IsStandard(prevouts[i].ScriptPubKey, transaction.Inputs[i].WitScript, ValidationFlags))
+                        throw new CryptographicException("A witness exceeds SHRINCSnet relay policy.");
+                }
+                prevoutScripts = prevouts.Select(prevout => prevout.ScriptPubKey.ToHex()).ToArray();
+                hex = transaction.ToHex();
+                txid = transaction.GetHash().ToString();
+            }
+            psbt = proposal.ToBase64();
         }
 
         return new(true, Amount: plan.Amount, Fee: plan.Fee, Total: plan.Total, Change: plan.Change,
             Vsize: plan.Vsize, Inputs: plan.Selected.Count, Selected: plan.Selected.Select(coin =>
-                new SelectedCoin(coin.Outpoint.Hash.ToString(), coin.Outpoint.N)).ToArray(), Hex: hex, Txid: txid);
+                new SelectedCoin(coin.Outpoint.Hash.ToString(), coin.Outpoint.N)).ToArray(), Hex: hex, Txid: txid, Psbt: psbt, PrevoutScripts: prevoutScripts);
     }
 
     private static PaymentPlan Plan(SignetKeys keys, Script recipient, Script changeScript, long amount,
@@ -153,7 +210,7 @@ internal static class WalletApi
 
         var selected = new List<SpendCoin>();
         byte[] placeholder = new byte[usePq ? ShrincsPublicKey.StatelessSignatureSize : 64];
-        int witnessSize = keys.Output(1, 0).Witness(placeholder, usePq).ToBytes().Length;
+        int witnessSize = keys.Output(1, 0).GetSpendPath(usePq).CreateWitness([placeholder]).ToBytes().Length;
         long inputFee = rate * (41 + witnessSize / 4);
         long total = 0;
         foreach (var coin in coins)
@@ -168,7 +225,7 @@ internal static class WalletApi
             }
 
             var output = keys.Output(coin.Branch, coin.Index);
-            transaction.Inputs.Add(coin.Outpoint).WitScript = output.Witness(placeholder, usePq);
+            transaction.Inputs.Add(coin.Outpoint).WitScript = output.GetSpendPath(usePq).CreateWitness([placeholder]);
             selected.Add(coin);
             total += coin.Value;
             if (total > MaxMoney)
@@ -202,9 +259,8 @@ internal static class WalletApi
         return new(transaction, selected, total, payment.Value.Satoshi, noChangeFee, 0, finalSize);
     }
 
-    private static void Sign(SignetKeys keys, Transaction tx, List<SpendCoin> coins, bool usePq)
+    private static TxOut[] ResolvePrevouts(List<SpendCoin> coins, WalletOutput[] outputs)
     {
-        var outputs = coins.Select(coin => keys.Output(coin.Branch, coin.Index)).ToArray();
         var prevouts = new TxOut[coins.Count];
         var parsed = new Dictionary<uint256, Transaction>();
         for (int i = 0; i < coins.Count; i++)
@@ -227,40 +283,85 @@ internal static class WalletApi
             prevouts[i] = prevout;
         }
 
-        var precomputed = tx.PrecomputeTransactionData(prevouts);
+        return prevouts;
+    }
+
+    private static void Sign(SignetKeys keys, PSBT proposal, List<SpendCoin> coins, HashcoverSpendPath[] paths, bool usePq)
+    {
         using var receivePq = usePq && coins.Any(coin => coin.Branch == 0) ? keys.Shrincs(0) : null;
         using var changePq = usePq && coins.Any(coin => coin.Branch == 1) ? keys.Shrincs(1) : null;
         for (int i = 0; i < coins.Count; i++)
         {
             var coin = coins[i];
+            var input = proposal.Inputs[i];
             byte[] signature;
             if (usePq)
-                signature = outputs[i].SignShrincs(tx, precomputed, i, (coin.Branch == 0 ? receivePq : changePq)!);
+                signature = input.SignHashcover(paths[i], (coin.Branch == 0 ? receivePq : changePq)!).ToBytes();
             else
             {
                 using var key = keys.Schnorr(coin.Branch, coin.Index);
-                signature = outputs[i].SignSchnorr(tx, precomputed, i, key);
+                signature = input.SignHashcover(paths[i], key).ToBytes();
             }
-            tx.Inputs[i].WitScript = outputs[i].Witness(signature, usePq);
+            input.FinalizeHashcover(paths[i], [signature], ValidationFlags);
         }
+    }
+
+    private static void ImportSignatures(string base64, PSBT approved, WalletOutput[] outputs,
+        HashcoverSpendPath[] paths, TxOut[] prevouts, bool usePq)
+    {
+        var imported = PSBT.Load(Convert.FromBase64String(base64), Bitcoin.Instance.Shrincsnet);
+        if (!imported.GetGlobalTransaction().ToBytes().AsSpan().SequenceEqual(approved.GetGlobalTransaction().ToBytes()))
+            throw new WalletInputException("The PSBT transaction differs from the reviewed payment.");
+
+        for (int i = 0; i < paths.Length; i++)
+        {
+            var input = imported.Inputs[i];
+            var approvedPrevout = prevouts[i];
+            if (input.WitnessUtxo is { } witnessUtxo && !Matches(witnessUtxo, approvedPrevout) ||
+                input.NonWitnessUtxo is { } funding && (funding.GetHash() != input.PrevOut.Hash ||
+                    input.PrevOut.N >= funding.Outputs.Count || !Matches(funding.Outputs[input.PrevOut.N], approvedPrevout)) ||
+                !Script.IsNullOrEmpty(input.FinalScriptSig))
+                throw new WalletInputException("The PSBT contains different funding data or an unexpected scriptSig.");
+
+            var path = paths[i];
+            byte[]? signature;
+            if (input.FinalScriptWitness is { } witness)
+            {
+                if (witness.PushCount != 3)
+                    throw new WalletInputException("The PSBT does not use the reviewed P2MR spending path.");
+                signature = witness.GetUnsafePush(0);
+                if (!witness.ToBytes().AsSpan().SequenceEqual(path.CreateWitness([signature]).ToBytes()))
+                    throw new WalletInputException("The PSBT does not use the reviewed P2MR spending path.");
+            }
+            else
+            {
+                signature = usePq
+                    ? input.GetHashcoverSignature(path, outputs[i].ShrincsKey)?.ToBytes()
+                    : input.GetHashcoverSignature(path, outputs[i].SchnorrKey)?.ToBytes();
+            }
+            if (signature is null || signature.Length != (usePq ? ShrincsPublicKey.StatelessSignatureSize : 64) ||
+                usePq && signature[0] != byte.MaxValue)
+                throw new WalletInputException("The PSBT needs a signature for the reviewed path using the default sighash.");
+            approved.Inputs[i].FinalizeHashcover(path, [signature], ValidationFlags);
+        }
+
+        static bool Matches(TxOut a, TxOut b) => a.Value == b.Value && a.ScriptPubKey == b.ScriptPubKey;
     }
 
     internal static Script Destination(string address)
     {
-        byte[] program;
-        byte version;
         try
         {
-            program = Bitcoin.Instance.Shrincsnet.GetBech32Encoder(Bech32Type.TAPROOT_ADDRESS, true)!.Decode(address, out version);
+            var parsed = BitcoinAddress.Create(address, Bitcoin.Instance.Shrincsnet);
+            if (parsed is BitcoinWitPubKeyAddress or BitcoinWitScriptAddress or TaprootAddress or BitcoinP2MRAddress)
+                return parsed.ScriptPubKey;
         }
         catch (FormatException)
         {
             throw new WalletInputException("Enter a valid tb1q, tb1p or tb1z address.");
         }
 
-        if (version == 0 ? program.Length is not (20 or 32) : version is not (1 or 2) || program.Length != 32)
-            throw new WalletInputException("Enter a supported tb1q, tb1p or tb1z address.");
-        return new Script([version == 0 ? (byte)0 : (byte)(0x50 + version), (byte)program.Length, .. program]);
+        throw new WalletInputException("Enter a supported tb1q, tb1p or tb1z address.");
     }
 
     private static List<SpendCoin> ReadCoins(JsonElement request)
@@ -325,7 +426,11 @@ internal sealed class WalletInputException(string message) : Exception(message);
 
 internal sealed record WalletReply(bool Ok, string? Error = null, string? Id = null, string? Words = null,
     string[]? Addresses = null, long? Amount = null, long? Fee = null, long? Total = null, long? Change = null,
-    int? Vsize = null, int? Inputs = null, SelectedCoin[]? Selected = null, string? Hex = null, string? Txid = null);
+    int? Vsize = null, int? Inputs = null, SelectedCoin[]? Selected = null, string? Hex = null, string? Txid = null, string? Psbt = null, string? ReceiveDescriptor = null, string? ChangeDescriptor = null,
+    string? Address = null, uint? Branch = null, uint? Index = null, string? Root = null, string? ScriptPubKey = null,
+    WalletLeafView[]? Leaves = null, int? Weight = null, string[]? PrevoutScripts = null,
+    [property: JsonPropertyName("inputDetails")] WalletInputView[]? InputDetails = null,
+    [property: JsonPropertyName("outputs")] WalletOutputView[]? OutputDetails = null);
 
 internal sealed record SelectedCoin(string Txid, uint Vout);
 

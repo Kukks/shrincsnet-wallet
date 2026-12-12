@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   API, GENESIS, HASHCOVER_BLOCK, HASHCOVER_HEIGHT, networkStatus, scanAddress, getUtxos,
-  getRawTx, getFees, broadcast, faucetUrl, explorerTx
+  getRawTx, getFees, broadcast, faucetUrl, explorerTx, openWalletScanner
 } from "../web/network.js";
 
 const address = "tb1zd8qd9ha9sult899pgpjqd7lqwfnsjkta98djs533e084rcpuhhpqye7xhs";
@@ -10,6 +10,7 @@ const script = "522069c0d2dfa5873eb394a1406406fbe0726709597d29db285231cbcf51e03c
 const raw = "00".repeat(20);
 const tip = "1".repeat(64);
 const txid = "2".repeat(64);
+const spender = "3".repeat(64);
 
 test("validates the custom chain and parses address, fees and raw output data", async () => {
   const handlers = new Map([
@@ -25,7 +26,9 @@ test("validates the custom chain and parses address, fees and raw output data", 
     ["/address/" + address + "/utxo", [{ txid, vout: 0, value: 4000, status: { confirmed: true } }]],
     ["/address/" + address + "/txs", [{ txid, status: { confirmed: true, block_time: 123 },
       vin: [{ prevout: { scriptpubkey: script, value: 3000 } }],
-      vout: [{ scriptpubkey: script, value: 2000 }, { scriptpubkey: "0014" + "00".repeat(20), value: 1000 }] }]]
+      vout: [{ scriptpubkey: script, value: 2000 }, { scriptpubkey: "0014" + "00".repeat(20), value: 1000 }] },
+    { txid: spender, status: { confirmed: false }, vin: [{ prevout: { scriptpubkey: script, value: 6000 } }],
+      vout: [{ scriptpubkey: script, value: 1000 }] }]]
   ]);
   let posts = 0;
   globalThis.fetch = async (url, opts) => {
@@ -46,7 +49,8 @@ test("validates the custom chain and parses address, fees and raw output data", 
   assert.equal((await networkStatus()).hashcoverActive, true);
   assert.deepEqual(await scanAddress(address), { confirmed: 9000, pending: -5000, balance: 4000, used: true,
     utxos: [{ txid, vout: 0, address, value: 4000, confirmed: true }],
-    history: [{ txid, confirmed: true, time: 123, delta: -1000 }] });
+    history: [{ txid, confirmed: true, time: 123, delta: -1000 },
+      { txid: spender, confirmed: false, time: null, delta: -5000 }] });
   await assert.rejects(getUtxos("bc1" + address.slice(3)), /address/);
   await assert.rejects(getUtxos(address.slice(0, -1) + "u"), /checksum/);
   assert.equal(await getRawTx(txid), raw);
@@ -64,4 +68,30 @@ test("validates the custom chain and parses address, fees and raw output data", 
   assert.equal(await broadcast(raw, txid), txid);
   assert.equal(posts, 1);
   await assert.rejects(broadcast(raw, "4".repeat(64)), /Unexpected transaction ID/);
+
+  const originalWebSocket = globalThis.WebSocket;
+  globalThis.WebSocket = class extends EventTarget {
+    constructor(url) {
+      super();
+      assert.equal(url, "wss://shrincsnet.com/electrum-websocket");
+      queueMicrotask(() => this.dispatchEvent(new Event("error")));
+    }
+    close() { this.dispatchEvent(new Event("close")); }
+  };
+  try {
+    handlers.set("/address/" + address, { address,
+      chain_stats: { tx_count: 0, funded_txo_sum: 0, spent_txo_sum: 0 },
+      mempool_stats: { tx_count: 1, funded_txo_sum: 4000, spent_txo_sum: 0 } });
+    handlers.set("/address/" + address + "/txs", [{ txid, status: { confirmed: true, block_time: 123 },
+      vin: [], vout: [{ scriptpubkey: script, value: 4000 }] }]);
+    const scanner = await openWalletScanner();
+    assert.equal(scanner.live, false);
+    const [row] = await scanner.scan([address]);
+    assert.equal(row.pending, 0);
+    assert.equal(row.confirmed, 4000);
+    assert.equal(row.utxos[0].confirmed, true);
+    assert.equal(row.history[0].confirmed, true);
+  } finally {
+    globalThis.WebSocket = originalWebSocket;
+  }
 });

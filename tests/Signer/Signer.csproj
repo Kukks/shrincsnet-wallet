@@ -9,6 +9,7 @@
   <ItemGroup>
     <Compile Include="../../Wallet.Wasm/WalletApi.cs" />
     <Compile Include="../../Wallet.Wasm/SignetKeys.cs" />
+    <Compile Include="../../Wallet.Wasm/WalletInspection.cs" />
     <ProjectReference Include="$(NBitcoinSource)/NBitcoin/NBitcoin.csproj" />
   </ItemGroup>
 </Project>

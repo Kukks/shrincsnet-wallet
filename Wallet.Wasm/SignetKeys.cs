@@ -50,12 +50,20 @@ internal sealed class SignetKeys : IDisposable
     public WalletOutput Output(uint branch, uint index)
     {
         Validate(branch, index);
+        return new WalletOutput(branches[branch].Derive(index), ShrincsPublic(branch));
+    }
+
+    public string WatchDescriptor(uint branch) =>
+        HashcoverDescriptor.CreateTaggedWallet(branches[branch], ShrincsPublic(branch), Bitcoin.Instance.Shrincsnet).ToString();
+
+    private ShrincsPublicKey ShrincsPublic(uint branch)
+    {
         if (pq[branch] is null)
         {
             using var privateKey = Shrincs(branch);
             pq[branch] = privateKey.PubKey;
         }
-        return new WalletOutput(branches[branch].Derive(index), pq[branch]!);
+        return pq[branch]!;
     }
 
     public Key Schnorr(uint branch, uint index)
@@ -108,77 +116,35 @@ internal sealed class SignetKeys : IDisposable
 
 internal sealed class WalletOutput
 {
-    private static ReadOnlySpan<byte> Context => "bitcoin/tapscript"u8;
-    private readonly TaprootInternalPubKey schnorr;
-    private readonly ShrincsPublicKey shrincs;
+    private readonly P2MRSpendInfo spendInfo;
     private readonly TapScript normalLeaf, pqLeaf;
-    private readonly byte[] root;
 
     public WalletOutput(ExtPubKey child, ShrincsPublicKey pq)
     {
-        schnorr = child.PubKey.TaprootInternalKey;
-        shrincs = pq;
-        normalLeaf = new TapScript(new Script([32, .. schnorr.ToBytes(), (byte)OpcodeType.OP_CHECKSIG]), TapLeafVersion.C0);
+        SchnorrKey = child.PubKey.TaprootInternalKey;
+        ShrincsKey = pq;
+        normalLeaf = new TapScript(new Script([32, .. SchnorrKey.ToBytes(), (byte)OpcodeType.OP_CHECKSIG]), TapLeafVersion.C0);
         pqLeaf = new TapScript(new Script([32, .. SHA256.HashData(child.ChainCode), (byte)OpcodeType.OP_DROP,
-            ShrincsPublicKey.Size, .. pq.ToBytes(), 0xd2]), TapLeafVersion.C0);
-        byte[] left = normalLeaf.LeafHash.ToBytes();
-        byte[] right = pqLeaf.LeafHash.ToBytes();
-        if (left.AsSpan().SequenceCompareTo(right) > 0)
-            (left, right) = (right, left);
-        using var hash = new HashStream { SingleSHA256 = true };
-        hash.InitializeTagged("TapBranch");
-        hash.Write(left);
-        hash.Write(right);
-        root = hash.GetHash().ToBytes();
+            ShrincsPublicKey.Size, .. pq.ToBytes(), (byte)OpcodeType.OP_CHECKSHRINCS]), TapLeafVersion.C0);
+        spendInfo = P2MRSpendInfo.Combine(P2MRSpendInfo.FromLeaf(normalLeaf), P2MRSpendInfo.FromLeaf(pqLeaf));
     }
 
-    public Script ScriptPubKey => new([0x52, 0x20, .. root]);
-    public string Address => Bitcoin.Instance.Shrincsnet.GetBech32Encoder(Bech32Type.TAPROOT_ADDRESS, true)!.Encode(2, root);
+    public TaprootInternalPubKey SchnorrKey { get; }
+    public ShrincsPublicKey ShrincsKey { get; }
+    public Script ScriptPubKey => spendInfo.ScriptPubKey;
+    public string Address => spendInfo.GetAddress(Bitcoin.Instance.Shrincsnet).ToString();
 
-    public WitScript Witness(byte[] signature, bool usePq)
-    {
-        byte[] control = [0xc1, .. (usePq ? normalLeaf : pqLeaf).LeafHash.ToBytes()];
-        return new WitScript(new[] { signature, (usePq ? pqLeaf : normalLeaf).Script.ToBytes(), control });
-    }
+    public WalletReply DescribeTree(uint branch, uint index) =>
+        new(true, Address: Address, Branch: branch, Index: index, Root: WalletInspection.Hex(spendInfo.MerkleRoot.ToBytes()),
+            ScriptPubKey: ScriptPubKey.ToHex(), Leaves:
+            [
+                WalletInspection.DescribeLeaf(normalLeaf, spendInfo.GetControlBlock(normalLeaf).ToBytes(), "Schnorr"),
+                WalletInspection.DescribeLeaf(pqLeaf, spendInfo.GetControlBlock(pqLeaf).ToBytes(), "SHRINCS")
+            ]);
 
-    public byte[] SignSchnorr(Transaction tx, TaprootReadyPrecomputedTransactionData data, int index, Key key)
+    public HashcoverSpendPath GetSpendPath(bool usePq)
     {
-        uint256 message = tx.GetSignatureHashTaproot(data, new TaprootExecutionData(index, normalLeaf.LeafHash));
-        byte[] signature = key.SignTaprootScriptSpend(message).ToBytes();
-        if (signature.Length != 64 || !TaprootSignature.TryParse(signature, out var parsed) ||
-            !schnorr.AsTaprootPubKey().VerifySignature(message, parsed.SchnorrSignature))
-            throw new CryptographicException("Schnorr self-verification failed.");
-        return signature;
-    }
-
-    public byte[] SignShrincs(Transaction tx, TaprootReadyPrecomputedTransactionData data, int index, ShrincsPrivateKey key)
-    {
-        byte[] message = ShrincsMessage(tx, data, index);
-        byte[] signature = key.Sign(message, Context);
-        if (signature.Length != ShrincsPublicKey.StatelessSignatureSize || !shrincs.Verify(message, signature, Context))
-            throw new CryptographicException("SHRINCS self-verification failed.");
-        return signature;
-    }
-
-    private byte[] ShrincsMessage(Transaction tx, TaprootReadyPrecomputedTransactionData data, int index)
-    {
-        using var hash = new HashStream { SingleSHA256 = true };
-        hash.InitializeTagged("TapSighash");
-        var stream = new BitcoinStream(hash, true);
-        hash.WriteByte(0); // Epoch
-        hash.WriteByte(0); // SIGHASH_DEFAULT
-        stream.ReadWrite(tx.Version);
-        stream.ReadWrite(tx.LockTime.Value);
-        stream.ReadWrite(data.HashPrevoutsSingle);
-        stream.ReadWrite(data.HashAmountsSingle);
-        stream.ReadWrite(data.HashScriptsSingle);
-        stream.ReadWrite(data.HashSequenceSingle);
-        stream.ReadWrite(data.HashOutputsSingle);
-        hash.WriteByte(2); // Script path, no annex
-        stream.ReadWrite((uint)index);
-        stream.ReadWrite(pqLeaf.LeafHash);
-        hash.WriteByte(3); // SHRINCS key version
-        stream.ReadWrite(uint.MaxValue);
-        return hash.GetHash().ToBytes();
+        TapScript leaf = usePq ? pqLeaf : normalLeaf;
+        return HashcoverSpendPath.FromP2MR(leaf, spendInfo.GetControlBlock(leaf));
     }
 }

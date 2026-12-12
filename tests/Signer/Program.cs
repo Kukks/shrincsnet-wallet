@@ -18,6 +18,33 @@ Require(receive[0] == "tb1zfq503eduzpnuzw3d4sqj8wagfaxq22hju9gxlssp6za4ej7z7q7qu
 Require(receive.Concat(change).All(a => a.StartsWith("tb1z")) && receive.Concat(change).Distinct().Count() == 4,
     "Receive and change addresses must be distinct witness v2.");
 
+var network = Bitcoin.Instance.Shrincsnet;
+var watched = Call(new { op = "watch" });
+var receiveWatch = HashcoverDescriptor.Parse(watched.GetProperty("receiveDescriptor").GetString()!, network);
+var changeWatch = HashcoverDescriptor.Parse(watched.GetProperty("changeDescriptor").GetString()!, network);
+Require(receiveWatch.Derive(10).GetAddress(network).ToString() == receive[0] &&
+    receiveWatch.Derive(11).GetAddress(network).ToString() == receive[1] &&
+    changeWatch.Derive(0).GetAddress(network).ToString() == change[0] &&
+    changeWatch.Derive(1).GetAddress(network).ToString() == change[1],
+    "Public descriptors reconstruct identical addresses.");
+Require(WalletApi.Destination(receive[0]).Equals(receiveWatch.Derive(10).ScriptPubKey),
+    "P2MR payment address parses through the native address API.");
+
+var tree = Call(new { op = "tree", branch = 0, index = 10 });
+var displayedLeaves = tree.GetProperty("leaves").EnumerateArray().ToArray();
+Require(tree.GetProperty("address").GetString() == receive[0] &&
+    ("5220" + tree.GetProperty("root").GetString()) == tree.GetProperty("scriptPubKey").GetString() &&
+    displayedLeaves.Length == 2 && displayedLeaves[1].GetProperty("opcodes").EnumerateArray().Last()
+        .GetProperty("name").GetString() == "OP_CHECKSHRINCS", "The tree inspector exposes the committed script and opcodes.");
+foreach (var displayed in displayedLeaves)
+{
+    var leaf = new TapScript(Script.FromHex(displayed.GetProperty("script").GetString()!),
+        (TapLeafVersion)displayed.GetProperty("version").GetInt32());
+    var proof = P2MRControlBlock.Parse(Convert.FromHexString(displayed.GetProperty("control").GetString()!));
+    Require(proof.VerifyCommitment(leaf, new uint256(Convert.FromHexString(tree.GetProperty("root").GetString()!))),
+        "Every displayed leaf proof commits to the displayed root.");
+}
+
 var destination = new Mnemonic(Words, Wordlist.English);
 using var destKey = destination.DeriveExtKey().Derive(99).PrivateKey;
 string address = destKey.PubKey.WitHash.GetAddress(Bitcoin.Instance.Shrincsnet).ToString();
@@ -57,9 +84,76 @@ foreach (string mode in new[] { "schnorr", "shrincs" })
     Require(parsed.GetHash().ToString() == signed.GetProperty("txid").GetString() &&
         parsed.Outputs[0].Value.Satoshi == 115_000 && parsed.Outputs[1].ScriptPubKey == WalletApi.Destination(change[1]) &&
         155_000 - parsed.TotalOut.Satoshi == vsize * 2, "Check outputs, serialized txid and exact fee.");
+    var prevoutObjects = parsed.Inputs.Select(input =>
+        (input.PrevOut.Hash == tx.GetHash() ? tx : txB).Outputs[input.PrevOut.N]).ToArray();
+    Require(VerifyInputs(parsed, prevoutObjects), "All inputs pass the native Hashcover interpreter.");
+
+    string[] prevoutScripts = signed.GetProperty("prevoutScripts").EnumerateArray().Select(p => p.GetString()!).ToArray();
+    var inspected = Call(new { op = "inspect", hex = parsed.ToHex(), prevoutScripts });
+    var details = inspected.GetProperty("inputDetails").EnumerateArray().ToArray();
+    Require(inspected.GetProperty("weight").GetInt32() is int weight && ((weight + 3) / 4) == vsize &&
+        details.Length == 3 && details.All(input => input.GetProperty("path").GetString() == "p2mr-script"),
+        "Inspect each witness and weight using its exact P2MR prevout.");
+    Require(details[0].GetProperty("witness")[0].GetString()!.Length == sigsize * 2 &&
+        inspected.GetProperty("outputs")[0].GetProperty("value").GetInt32() == 115_000,
+        "Display the full signature without changing the Bitcoin transaction.");
+    Require(!Call(new { op = "inspect", hex = parsed.ToHex() }).GetProperty("inputDetails")[0].TryGetProperty("path", out _),
+        "Without a prevout, display the raw witness without inferring the spend type.");
+    var otherPrevouts = prevoutScripts.ToArray();
+    otherPrevouts[0] = WalletApi.Destination(receive[0]).ToHex();
+    if (otherPrevouts[0] == prevoutScripts[0])
+        otherPrevouts[0] = WalletApi.Destination(receive[1]).ToHex();
+    Require(!Call(new { op = "inspect", hex = parsed.ToHex(), prevoutScripts = otherPrevouts })
+        .GetProperty("inputDetails")[0].TryGetProperty("path", out _),
+        "A witness with a mismatched prevout is unclassified.");
+
+    var draft = Payment("exportPsbt", address, 115_000, mode, coins);
+    Require(Ok(draft) && !draft.TryGetProperty("hex", out _), "The unsigned PSBT accompanies the same quote.");
+    string draftBase64 = draft.GetProperty("psbt").GetString()!;
+    var unsigned = PSBT.Parse(draftBase64, network);
+    Require(unsigned.Inputs.All(input => !input.IsFinalized() && input.GetHashcoverPaths().Count() == 1) &&
+        unsigned.GetGlobalTransaction().GetHash() == parsed.GetHash(), "The export includes the reviewed path for each input.");
+    Require(!Ok(Payment("importPsbt", address, 115_000, mode, coins, draftBase64)), "Reject an unsigned PSBT.");
+
+    if (mode == "schnorr")
+    {
+        using var keys = new SignetKeys(new Mnemonic(Words, Wordlist.English));
+        for (int i = 0; i < unsigned.Inputs.Count; i++)
+        {
+            var input = unsigned.Inputs[i];
+            Funding coin = coins.Single(candidate => candidate.txid == input.PrevOut.Hash.ToString() &&
+                candidate.vout == input.PrevOut.N);
+            using var key = keys.Schnorr(coin.branch, coin.index);
+            input.SignHashcover(input.GetHashcoverPaths().Single(), key);
+        }
+        Require(Ok(Payment("importPsbt", address, 115_000, mode, coins, unsigned.ToBase64())),
+            "Accept a compatible signed PSBT with partial signatures for every reviewed input.");
+    }
+
+    string signedBase64 = signed.GetProperty("psbt").GetString()!;
+    var imported = Payment("importPsbt", address, 115_000, mode, coins, signedBase64);
+    Require(Ok(imported) && imported.GetProperty("hex").GetString() == parsed.ToHex(),
+        "Accept a finalized PSBT that matches the transaction and approved path.");
+    Require(!Ok(Payment("importPsbt", address, 115_001, mode, coins, signedBase64)), "Reject changed recipient amount.");
+
+    var corrupted = PSBT.Parse(signedBase64, network);
+    var pushes = Enumerable.Range(0, 3).Select(i => corrupted.Inputs[0].FinalScriptWitness!.GetUnsafePush(i).ToArray()).ToArray();
+    pushes[2][1] ^= 1;
+    corrupted.Inputs[0].FinalScriptWitness = new WitScript(pushes);
+    Require(!VerifyInputs(corrupted.ExtractTransaction(), prevoutObjects) &&
+        !Ok(Payment("importPsbt", address, 115_000, mode, coins, corrupted.ToBase64())), "Reject a changed Merkle proof.");
+    pushes[2][1] ^= 1;
+    pushes[0][1] ^= 1;
+    corrupted.Inputs[0].FinalScriptWitness = new WitScript(pushes);
+    Require(!Ok(Payment("importPsbt", address, 115_000, mode, coins, corrupted.ToBase64())), "Reject a changed signature.");
+    corrupted = PSBT.Parse(signedBase64, network);
+    var wrong = prevoutObjects[0].Clone();
+    wrong.Value += Money.Satoshis(1);
+    corrupted.Inputs[0].WitnessUtxo = wrong;
+    Require(!Ok(Payment("importPsbt", address, 115_000, mode, coins, corrupted.ToBase64())), "Reject changed PSBT funding value.");
+
     Console.WriteLine($"{mode}: three inputs, {vsize} vB, {vsize * 2} sats fee.");
-    var prevouts = parsed.Inputs.Select(input =>
-        Convert.ToHexStringLower((input.PrevOut.Hash == tx.GetHash() ? tx : txB).Outputs[input.PrevOut.N].ToBytes())).ToArray();
+    var prevouts = prevoutObjects.Select(output => Convert.ToHexStringLower(output.ToBytes())).ToArray();
     vectors.Add(new { mode, transaction = parsed.ToHex(), prevouts });
 }
 
@@ -95,8 +189,14 @@ static JsonElement Call(object request)
 static bool Ok(JsonElement result) => result.GetProperty("ok").GetBoolean();
 static string[] Addresses(int branch, int start, int count) =>
     Call(new { op = "addresses", branch, start, count }).GetProperty("addresses").EnumerateArray().Select(a => a.GetString()!).ToArray();
-static JsonElement Payment(string op, string address, long amount, string mode, Funding[] coins) =>
-    Call(new { op, address, amount, mode, coins, rate = 2, changeIndex = 1 });
+static JsonElement Payment(string op, string address, long amount, string mode, Funding[] coins, string? psbt = null) =>
+    Call(new { op, address, amount, mode, coins, psbt, rate = 2, changeIndex = 1 });
+static bool VerifyInputs(Transaction transaction, TxOut[] prevouts)
+{
+    var validator = transaction.CreateValidator(prevouts);
+    validator.ScriptVerify = WalletApi.ValidationFlags;
+    return validator.ValidateInputs().All(result => result.Error is null);
+}
 static void Require(bool expected, string message)
 {
     if (!expected)

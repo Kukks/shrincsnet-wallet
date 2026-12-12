@@ -8,6 +8,8 @@ const GAP = 20;
 const LIMIT = 500;
 const MAX_ISSUED = LIMIT - GAP - 1;
 const BATCH = 20;
+const WATCH_BATCH = 40;
+const POLL_INTERVAL = 30_000;
 let epoch = 0;
 let session;
 let transition = Promise.resolve();
@@ -48,7 +50,10 @@ function cursor(wallet, branch, candidate) {
 function setSession(response, words, fresh = false) {
   if (!/^[a-f0-9]{32}$/.test(response.id)) throw new Error("Invalid wallet fingerprint from the signer.");
   readCursors(response.id);
-  session = { id: response.id, words, fresh, lastUsed: [-1, -1], reserved: new Set(), addresses: [new Map(), new Map()] };
+  session = {
+    id: response.id, words, fresh, lastUsed: [-1, -1], reserved: new Set(),
+    addresses: [new Map(), new Map()], derivations: [new Map(), new Map()], rows: new Map(), dirty: new Map(), revision: 0
+  };
   return session;
 }
 
@@ -111,7 +116,11 @@ export function save(password) {
 
 export function lock() {
   ++epoch;
-  if (session) session.words = "";
+  if (session) {
+    session.words = "";
+    session.watcher?.stop();
+    stopScanner(session);
+  }
   session = undefined;
   return lifecycle(() => invoke({ op: "lock" }));
 }
@@ -129,11 +138,16 @@ async function storedAddress(wallet, branch, index) {
   const addresses = wallet.addresses[branch];
   if (!addresses.has(index)) {
     const start = index - index % BATCH;
-    const count = Math.min(BATCH, LIMIT - start);
-    const result = await invoke({ op: "addresses", branch, start, count });
-    current(wallet);
-    if (!Array.isArray(result.addresses) || result.addresses.length !== count) throw new Error("Invalid signer address batch.");
-    result.addresses.forEach((address, offset) => addresses.set(start + offset, address));
+    const pending = wallet.derivations[branch];
+    if (!pending.has(start)) {
+      const count = Math.min(BATCH, LIMIT - start);
+      pending.set(start, invoke({ op: "addresses", branch, start, count }).then(result => {
+        current(wallet);
+        if (!Array.isArray(result.addresses) || result.addresses.length !== count) throw new Error("Invalid signer address batch.");
+        result.addresses.forEach((address, offset) => addresses.set(start + offset, address));
+      }).finally(() => pending.delete(start)));
+    }
+    await pending.get(start);
   }
   return addresses.get(index);
 }
@@ -145,70 +159,234 @@ function outpoint(coin) {
 function recordActivity(draft, rows) {
   for (const row of rows) {
     const other = draft.activity.get(row.txid);
-    const delta = row.delta + (other?.delta ?? 0);
-    if (!Number.isSafeInteger(delta)) throw new Error("Invalid activity total.");
+    const delta = row.delta === null || other?.delta === null ? null : row.delta + (other?.delta ?? 0);
+    if (delta !== null && !Number.isSafeInteger(delta)) throw new Error("Invalid activity total.");
     draft.activity.set(row.txid, {
       ...row, delta,
-      confirmed: row.confirmed || !!other?.confirmed,
+      confirmed: row.confirmed && (other?.confirmed ?? true),
       time: row.time ?? other?.time ?? 0
     });
   }
 }
 
-async function discover(wallet, draft, branch, onProgress) {
-  let lastUsed = -1;
-  let index = 0;
-  let horizon = cursor(wallet, branch) + 1;
-  while (index < Math.max(lastUsed + 1 + GAP, horizon)) {
-    if (index >= LIMIT) throw new Error("Discovery exceeded 500 addresses. This wallet needs a wider recovery scan.");
-    current(wallet);
-    const address = await storedAddress(wallet, branch, index);
-    const row = await net.scanAddress(address);
-    current(wallet);
-    if (row.used) lastUsed = index;
+function stopScanner(wallet) {
+  wallet.abortScanner?.abort();
+  wallet.abortScanner = undefined;
+  wallet.scanner = undefined;
+}
+
+function flagChanged(wallet, addresses) {
+  for (const address of addresses) wallet.dirty.set(address, ++wallet.revision);
+  wallet.watcher?.queue();
+}
+
+function scanner(wallet) {
+  if (!wallet.scanner) {
+    wallet.abortScanner = new AbortController();
+    wallet.scanner = net.openWalletScanner({
+      signal: wallet.abortScanner.signal,
+      onChange: addresses => {
+        if (session === wallet) flagChanged(wallet, addresses);
+      }
+    });
+  }
+  return wallet.scanner;
+}
+
+async function collect(wallet, source, rows, batch, run, onProgress) {
+  const targets = await Promise.all(batch.map(async ({ branch, index }) => ({
+    branch, index, address: await storedAddress(wallet, branch, index)
+  })));
+  run.signal.throwIfAborted();
+  const data = await source.scan(targets.map(row => row.address), { fresh: run.fresh });
+  current(wallet);
+  run.signal.throwIfAborted();
+  for (let i = 0; i < targets.length; i++) rows.set(targets[i].address, { ...targets[i], ...data[i] });
+  run.scanned += targets.length;
+  onProgress?.({ scanned: run.scanned });
+}
+
+async function discover(wallet, source, rows, run, onProgress) {
+  const index = [0, 0];
+  const lastUsed = [-1, -1];
+  for (;;) {
+    for (const row of rows.values()) {
+      if (row.used) lastUsed[row.branch] = Math.max(lastUsed[row.branch], row.index);
+    }
+    const batch = [];
+    for (const branch of [0, 1]) {
+      const stop = Math.max(lastUsed[branch] + 1 + GAP, cursor(wallet, branch) + 1);
+      if (stop > LIMIT) throw new Error("Discovery exceeded 500 addresses. This wallet needs a wider recovery scan.");
+      const end = batch.length + WATCH_BATCH / 2;
+      while (index[branch] < stop && batch.length < end) {
+        const i = index[branch]++;
+        if (!rows.has(wallet.addresses[branch].get(i))) batch.push({ branch, index: i });
+      }
+    }
+    if (!batch.length) return lastUsed;
+    await collect(wallet, source, rows, batch, run, onProgress);
+  }
+}
+
+async function snapshotWallet(wallet, { onProgress, fast }) {
+  const scannerPromise = scanner(wallet);
+  const run = { signal: wallet.abortScanner.signal, scanned: 0, fresh: !fast };
+  const source = await scannerPromise;
+  await source.refresh();
+  current(wallet);
+  run.signal.throwIfAborted();
+  const initialCheck = wallet.rows.size === 0;
+  const chain = !source.live || !fast || initialCheck
+    ? await net.networkStatus({ fresh: !fast || initialCheck }) : null;
+  const dirty = new Map(wallet.dirty);
+  const rows = new Map(wallet.rows);
+  const resubscribe = source.live && (wallet.lastScanner !== source || wallet.lastConnection !== source.connection);
+  const batch = [...rows.values()].filter(row => !fast || resubscribe || dirty.has(row.address));
+  if (fast && !source.live) {
+    const cursors = readCursors(wallet.id);
+    for (const row of rows.values()) {
+      if (row.index <= cursors[row.branch] && !batch.includes(row)) batch.push(row);
+    }
+  }
+  for (let offset = 0; offset < batch.length; offset += WATCH_BATCH) {
+    await collect(wallet, source, rows, batch.slice(offset, offset + WATCH_BATCH), run, onProgress);
+  }
+  const lastUsed = await discover(wallet, source, rows, run, onProgress);
+  current(wallet);
+  run.signal.throwIfAborted();
+  const height = source.live ? source.height : (chain ?? await net.networkStatus()).height;
+  current(wallet);
+  run.signal.throwIfAborted();
+  const index = cursor(wallet, 0, lastUsed[0] + 1);
+  const changeIndex = cursor(wallet, 1, lastUsed[1] + 1);
+  const address = index <= MAX_ISSUED ? await storedAddress(wallet, 0, index) : null;
+  current(wallet);
+  run.signal.throwIfAborted();
+  const draft = { activity: new Map(), coins: new Map(), confirmed: 0, pending: 0 };
+  const watched = [...rows.values()].sort((a, b) => a.branch - b.branch || a.index - b.index).map(row => {
     draft.confirmed += row.confirmed;
     draft.pending += row.pending;
     if (!Number.isSafeInteger(draft.pending) || !Number.isSafeInteger(draft.confirmed)) throw new Error("Invalid wallet balance.");
     recordActivity(draft, row.history);
+    let spendable = 0;
+    let unconfirmed = 0;
     for (const utxo of row.utxos) {
-      if (!utxo.confirmed || utxo.value <= 0 || wallet.reserved.has(outpoint(utxo))) continue;
-      const coin = { txid: utxo.txid, vout: utxo.vout, value: utxo.value, branch, index };
-      if (draft.coins.has(outpoint(coin))) throw new Error("The explorer returned conflicting unspent outputs.");
+      if (utxo.value <= 0 || wallet.reserved.has(outpoint(utxo))) continue;
+      const { txid, vout, value, confirmed } = utxo;
+      const coin = { txid, vout, value, confirmed, branch: row.branch, index: row.index };
+      if (draft.coins.has(outpoint(coin))) throw new Error("SHRINCSnet returned conflicting unspent outputs.");
       draft.coins.set(outpoint(coin), coin);
+      if (confirmed) spendable += value;
+      else unconfirmed += value;
     }
-    onProgress?.({ scanned: ++draft.scanned });
-    index++;
-    horizon = Math.max(horizon, cursor(wallet, branch) + 1);
+    const active = row.branch === 0 ? index : changeIndex;
+    const phase = row.used ? "used" : row.index < active ? "issued" :
+      row.index === active ? (row.branch === 0 ? "receive" : "change") : "lookahead";
+    return { ...row, spendable, unconfirmed, phase, current: row.index === active && active <= MAX_ISSUED };
+  });
+  for (const [address, revision] of dirty) {
+    if (wallet.dirty.get(address) === revision) wallet.dirty.delete(address);
   }
-  return lastUsed;
+  wallet.rows = rows;
+  wallet.lastScanner = source;
+  wallet.lastConnection = source.connection;
+  wallet.lastUsed = lastUsed;
+  wallet.coins = draft.coins;
+  wallet.activity = draft.activity;
+  wallet.fresh = false;
+  return {
+    id: wallet.id, height, address, balance: draft.confirmed + draft.pending,
+    confirmed: draft.confirmed, pending: draft.pending,
+    spendable: watched.reduce((sum, row) => sum + row.spendable, 0),
+    mempoolSpendable: watched.reduce((sum, row) => sum + row.unconfirmed, 0),
+    activity: [...draft.activity.values()].sort((a, b) => Number(a.confirmed) - Number(b.confirmed) || b.time - a.time),
+    watched, live: source.live
+  };
 }
 
-export async function sync({ onProgress } = {}) {
+export async function sync({ onProgress, fast = false } = {}) {
   const wallet = unlocked();
   if (wallet.syncing) return wallet.syncing;
   if (wallet.busy) throw new Error("Wait for the current payment action to finish.");
-  wallet.syncing = (async () => {
-    const { height } = await net.networkStatus({ fresh: true });
-    current(wallet);
-    const draft = { activity: new Map(), coins: new Map(), confirmed: 0, pending: 0, scanned: 0 };
-    const lastUsed = [];
-    for (const branch of [0, 1]) lastUsed.push(await discover(wallet, draft, branch, onProgress));
-    current(wallet);
-    const index = cursor(wallet, 0, lastUsed[0] + 1);
-    cursor(wallet, 1, lastUsed[1] + 1);
-    const address = index <= MAX_ISSUED ? await storedAddress(wallet, 0, index) : null;
-    current(wallet);
-    wallet.lastUsed = lastUsed;
-    wallet.coins = draft.coins;
-    wallet.fresh = false;
-    return {
-      id: wallet.id, height, address, balance: draft.confirmed + draft.pending,
-      confirmed: draft.confirmed, pending: draft.pending,
-      spendable: [...draft.coins.values()].reduce((sum, coin) => sum + coin.value, 0),
-      activity: [...draft.activity.values()].sort((a, b) => b.time - a.time)
-    };
-  })().finally(() => { wallet.syncing = undefined; });
+  wallet.syncing = snapshotWallet(wallet, { onProgress, fast }).finally(() => { wallet.syncing = undefined; });
   return wallet.syncing;
+}
+
+export function watchWallet({ onSnapshot, onError, immediate = false } = {}) {
+  const wallet = unlocked();
+  wallet.watcher?.stop();
+  let stopped = false;
+  let timer;
+  let running = false;
+  let queued = false;
+  const watcher = {
+    queue(delay = 350) {
+      if (stopped) return;
+      if (running) {
+        queued = true;
+        return;
+      }
+      clearTimeout(timer);
+      timer = setTimeout(tick, delay);
+    },
+    stop() {
+      stopped = true;
+      clearTimeout(timer);
+      stopScanner(wallet);
+      if (wallet.watcher === watcher) wallet.watcher = undefined;
+    }
+  };
+  async function tick() {
+    if (stopped || session !== wallet) return;
+    if (wallet.busy) {
+      watcher.queue(1200);
+      return;
+    }
+    running = true;
+    let updated = false;
+    try {
+      const snapshot = await sync({ fast: true });
+      if (!stopped && session === wallet) {
+        onSnapshot?.(snapshot);
+        updated = true;
+      }
+    } catch (error) {
+      if (!stopped && session === wallet) onError?.(error);
+    } finally {
+      running = false;
+      watcher.queue(queued || (updated && wallet.dirty.size) ? 350 : POLL_INTERVAL);
+      queued = false;
+    }
+  }
+  wallet.watcher = watcher;
+  watcher.queue(immediate || wallet.dirty.size ? 350 : POLL_INTERVAL);
+  return () => watcher.stop();
+}
+
+export async function transactionDetails(txid) {
+  const wallet = unlocked();
+  const [detail, raw] = await Promise.all([net.getTransaction(txid), net.getRawTx(txid)]);
+  current(wallet);
+  const known = wallet.activity?.get(txid);
+  if (!known) return { ...detail, raw };
+  return { ...detail, raw, confirmed: known.confirmed, time: known.confirmed ? known.time || detail.time : null };
+}
+
+export function watchAddress(address) {
+  const wallet = unlocked();
+  const owned = wallet.addresses.some(branch => [...branch.values()].includes(address));
+  if (!owned) throw new Error("This address is outside the wallet's scan range.");
+  flagChanged(wallet, [address]);
+}
+
+export async function watchDescriptors() {
+  const wallet = unlocked();
+  const { receiveDescriptor, changeDescriptor } = await invoke({ op: "watch" });
+  current(wallet);
+  if (typeof receiveDescriptor !== "string" || typeof changeDescriptor !== "string") {
+    throw new Error("Cannot export the wallet descriptors.");
+  }
+  return { receiveDescriptor, changeDescriptor };
 }
 
 export async function receiveAddress() {
@@ -223,7 +401,7 @@ export async function receiveAddress() {
 
 export async function nextAddress() {
   const wallet = unlocked();
-  if (wallet.syncing || !wallet.coins) throw new Error("Wait for transaction history to finish syncing.");
+  if (!wallet.coins) throw new Error("Wait for transaction history to finish syncing.");
   const index = cursor(wallet, 0) + 1;
   if (index > wallet.lastUsed[0] + GAP || index > MAX_ISSUED) {
     throw new Error("Receive address limit reached. Sync after receiving a payment before issuing more addresses.");
@@ -232,6 +410,7 @@ export async function nextAddress() {
   current(wallet);
   if (cursor(wallet, 0) >= index) throw new Error("The receive address changed. Refresh the wallet.");
   cursor(wallet, 0, index);
+  flagChanged(wallet, [address]);
   return address;
 }
 
@@ -244,11 +423,14 @@ function checkSelection(plan, result) {
   }
 }
 
-export async function quote({ address, amount, rate, mode }) {
+export async function quote({ address, amount, rate, mode, includeUnconfirmed = false }) {
   const wallet = unlocked();
-  if (wallet.busy || wallet.syncing || !wallet.coins) throw new Error("Wait for the wallet to finish syncing or signing.");
+  if (wallet.syncing) await wallet.syncing;
+  current(wallet);
+  if (wallet.busy || !wallet.coins) throw new Error("Wait for the wallet to finish syncing or signing.");
   if (!Number.isSafeInteger(amount) || amount < 0 || !Number.isSafeInteger(rate) || rate < 1 || rate > 1000 ||
-      !["schnorr", "shrincs"].includes(mode) || typeof address !== "string" || !address.startsWith("tb1")) {
+      !["schnorr", "shrincs"].includes(mode) || typeof includeUnconfirmed !== "boolean" ||
+      typeof address !== "string" || !address.startsWith("tb1")) {
     throw new Error("Enter a testnet address, amount in sats and fee rate from 1 to 1,000 sat/vB.");
   }
   if (wallet.signed) throw new Error("Broadcast the signed transaction or lock this session before creating another.");
@@ -261,14 +443,15 @@ export async function quote({ address, amount, rate, mode }) {
   try {
     await net.networkStatus();
     current(wallet);
-    const plan = { address, amount, rate, mode, changeIndex,
-      coins: [...wallet.coins.values()].filter(coin => !wallet.reserved.has(outpoint(coin))) };
-    if (!plan.coins.length) throw new Error("A confirmed unspent output is required.");
+    const plan = { address, amount, rate, mode, changeIndex, includeUnconfirmed,
+      coins: [...wallet.coins.values()].filter(coin => (coin.confirmed || includeUnconfirmed) && !wallet.reserved.has(outpoint(coin))) };
+    if (!plan.coins.length) throw new Error(includeUnconfirmed ? "An unspent output is required." : "A confirmed unspent output is required.");
     const result = await invoke({ op: "quote", ...plan });
     current(wallet);
     checkSelection(plan, result);
     wallet.plan = { request: plan, expected: result };
-    return result;
+    const pendingInputs = result.selected.filter(item => !wallet.coins.get(outpoint(item))?.confirmed).length;
+    return pendingInputs ? { ...result, pendingInputs } : result;
   } finally {
     wallet.busy = false;
   }
@@ -277,13 +460,37 @@ export async function quote({ address, amount, rate, mode }) {
 export async function sign() {
   const wallet = unlocked();
   if (wallet.signed) return wallet.signed.result;
-  if (wallet.busy || wallet.syncing || !wallet.plan) throw new Error("Review a fresh transaction quote before signing.");
+  return completePayment("sign");
+}
+
+export function exportPsbt() {
+  return completePayment("exportPsbt");
+}
+
+export function importPsbt(psbt) {
+  if (typeof psbt !== "string" || psbt.length > 1_000_000 || !/^cHNidP[a-zA-Z0-9+/]+={0,2}$/.test(psbt)) {
+    throw new Error("Enter a Base64-encoded PSBT under 1 MB.");
+  }
+  return completePayment("importPsbt", psbt);
+}
+
+async function completePayment(op, psbt) {
+  const wallet = unlocked();
+  if (wallet.syncing) await wallet.syncing;
+  current(wallet);
+  if (wallet.busy || !wallet.plan) throw new Error("Review a fresh transaction quote first.");
   wallet.busy = true;
-  const { request, expected } = wallet.plan;
+  const plan = wallet.plan;
+  const { request, expected } = plan;
   try {
     await net.networkStatus({ fresh: true });
     current(wallet);
     const selected = new Set(expected.selected.map(outpoint));
+    if (expected.selected.some(coin => {
+      const currentCoin = wallet.coins.get(outpoint(coin));
+      return !currentCoin || (!currentCoin.confirmed && !request.includeUnconfirmed) || wallet.reserved.has(outpoint(coin));
+    }))
+      throw new Error("A reviewed input is no longer available. Quote the payment again.");
     const first = new Map();
     for (const coin of expected.selected) {
       if (!first.has(coin.txid)) first.set(coin.txid, outpoint(coin));
@@ -298,24 +505,33 @@ export async function sign() {
         coins.push(coin);
       }
     }
-    if (cursor(wallet, 1) !== request.changeIndex) throw new Error("The change address advanced. Quote the payment again.");
-    if (expected.change > 0) cursor(wallet, 1, request.changeIndex + 1);
-    const result = await invoke({ op: "sign", ...request, coins });
+    const expectedCursor = request.changeIndex + Number(plan.changeReserved ?? false);
+    if (cursor(wallet, 1) !== expectedCursor) throw new Error("The change address advanced. Quote the payment again.");
+    const result = await invoke({ op, ...request, coins, psbt });
     current(wallet);
     checkSelection(request, result);
     for (const field of ["amount", "fee", "total", "change", "vsize", "inputs"]) {
-      if (result[field] !== expected[field]) throw new Error("The signed result differs from the quote. Review a new payment.");
+      if (result[field] !== expected[field]) throw new Error("The signer result differs from the quote. Review a new payment.");
     }
     if (result.selected.map(outpoint).some(id => !selected.has(id)) || result.selected.length !== selected.size ||
-        typeof result.hex !== "string" || !/^[a-f0-9]{64}$/.test(result.txid)) {
-      throw new Error("The signed inputs differ from the quote.");
+        typeof result.psbt !== "string" || !result.psbt.startsWith("cHNidP")) {
+      throw new Error("The signer result differs from the reviewed inputs.");
+    }
+
+    if (expected.change > 0 && !plan.changeReserved) {
+      if (cursor(wallet, 1) !== expectedCursor) throw new Error("The change address advanced. Quote the payment again.");
+      cursor(wallet, 1, request.changeIndex + 1);
+      plan.changeReserved = true;
+    }
+
+    if (op === "exportPsbt") return result.psbt;
+    if (typeof result.hex !== "string" || !/^[a-f0-9]{64}$/.test(result.txid)) {
+      throw new Error("The signer did not return a valid transaction.");
     }
     wallet.plan = undefined;
-    wallet.signed = { result: { hex: result.hex, txid: result.txid }, selected };
+    const scripts = result.prevoutScripts ? { prevoutScripts: result.prevoutScripts } : {};
+    wallet.signed = { result: { hex: result.hex, txid: result.txid, psbt: result.psbt, ...scripts }, selected };
     return wallet.signed.result;
-  } catch (error) {
-    wallet.plan = undefined;
-    throw error;
   } finally {
     wallet.busy = false;
   }

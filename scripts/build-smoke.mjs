@@ -100,17 +100,37 @@ try {
     ));
     assert.equal(receive, expectedAddress);
     assert.notEqual(change, receive);
+    const tree = await invoke({ op: "tree", branch: 0, index: 10 });
+    assert.equal(tree.address, receive);
+    assert.equal(tree.scriptPubKey, "5220" + tree.root);
+    assert.deepEqual(tree.leaves.map(leaf => leaf.opcodes.at(-1).name), ["OP_CHECKSIG", "OP_CHECKSHRINCS"]);
     const validQr = await page.evaluate(async address => {
         const { qrSvg } = await import("./qr.js");
         return qrSvg(address).querySelector("path")?.getAttribute("d").startsWith("M");
     }, receive);
     assert.equal(validQr, true);
+    const descriptors = await invoke({ op: "watch" });
+    assert.match(descriptors.receiveDescriptor, /^mr\(.+#[a-z0-9]{8}$/);
+    assert.match(descriptors.changeDescriptor, /^mr\(.+#[a-z0-9]{8}$/);
+    assert.notEqual(descriptors.receiveDescriptor, descriptors.changeDescriptor);
 
     const coins = fundingTransaction([receive, change]);
     for (const mode of ["schnorr", "shrincs"]) {
         const payment = { address: expectedAddress, amount: 150_000, rate: 2, mode, changeIndex: 11, coins };
         const quote = await invoke({ op: "quote", ...payment });
+        const unsigned = await invoke({ op: "exportPsbt", ...payment });
+        assert.match(unsigned.psbt, /^cHNidP/);
+        assert.equal(unsigned.hex, undefined);
+        await assert.rejects(invoke({ op: "importPsbt", ...payment, psbt: unsigned.psbt }), /needs a signature/i);
         const signed = await invoke({ op: "sign", ...payment });
+        const imported = await invoke({ op: "importPsbt", ...payment, psbt: signed.psbt });
+        assert.equal(imported.hex, signed.hex);
+        const transaction = await invoke({ op: "inspect", hex: signed.hex, prevoutScripts: signed.prevoutScripts });
+        assert.equal(transaction.vsize, signed.vsize);
+        assert.equal(transaction.inputDetails.length, signed.inputs);
+        assert.ok(transaction.inputDetails.every(input => input.path === "p2mr-script" && input.witness.length === 3));
+        assert.equal(transaction.inputDetails[0].witness[0].length, mode === "schnorr" ? 128 : 11554);
+        await assert.rejects(invoke({ op: "importPsbt", ...payment, amount: 150_001, psbt: signed.psbt }), /differs/i);
         assert.equal(signed.inputs, 2);
         assert.equal(signed.fee, quote.fee);
         assert.equal(signed.vsize, quote.vsize);

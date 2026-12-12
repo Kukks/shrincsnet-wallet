@@ -5,11 +5,12 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light">
   <meta name="description" content="Canopy is an experimental self-custody wallet for SHRINCSnet test coins.">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'self' https://mempool.shrincsnet.com; worker-src 'self'; script-src 'self' 'wasm-unsafe-eval'; form-action 'none'; base-uri 'none'; object-src 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'self' https://mempool.shrincsnet.com wss://shrincsnet.com; worker-src 'self'; script-src 'self' 'wasm-unsafe-eval'; form-action 'none'; base-uri 'none'; object-src 'none'">
   <meta name="referrer" content="no-referrer">
   <title>Canopy Wallet</title>
   <link rel="icon" href="./assets/canopy.svg" type="image/svg+xml">
   <link rel="stylesheet" href="./styles.css">
+  <link rel="stylesheet" href="./showcase.css">
   <script type="module" src="./app.js"></script>
 </head>
 <body>
@@ -43,6 +44,7 @@
       </div>
     </section>
     <section id="dashboard" aria-labelledby="dashboard-title" hidden>
+      <p id="session-reminder" class="fine session-reminder" hidden>Session only · Back up or save in Settings before reloading.</p>
       <div class="dashboard-head"><div><p class="kicker">YOUR TEST WALLET</p><h1 id="dashboard-title">Wallet overview</h1></div><button id="refresh" class="secondary" type="button">Refresh balance</button></div>
       <div class="dashboard-grid">
         <div class="wallet-card">
@@ -54,6 +56,37 @@
         <aside class="guide" id="guide-faucet"><span class="kicker">GET STARTED</span><h2>Get test coins</h2><p>Copy a receiving address and use the SHRINCSnet faucet to fund it with test coins.</p><button id="guide-receive" class="link-button" type="button">Open receiving address <span aria-hidden="true">→</span></button></aside>
         <aside class="guide" id="guide-spend" hidden><span class="kicker">WALLET POLICY</span><h2>Two ways to spend</h2><p>Either signature can spend an output. A Schnorr signature is 64 bytes. Canopy’s stateless SHRINCS signature is 5,777 bytes.</p><button id="guide-send" class="link-button" type="button">Open payment form <span aria-hidden="true">→</span></button></aside>
       </div>
+      <section id="canopy-showcase" class="canopy-showcase" aria-label="P2MR explorer" hidden>
+        <section class="canopy-lab" aria-labelledby="canopy-tree-title">
+          <div class="canopy-lab-header">
+            <div class="canopy-lab-title">
+              <svg class="canopy-lab-mark" width="32" height="32" viewBox="0 0 32 32" fill="none" aria-hidden="true"><path d="M16 8v9M7 24v-4h18v4M16 17v3" stroke="currentColor" stroke-width="1.5"/><path d="m16 2 4 4-4 4-4-4 4-4ZM4 24h6v6H4zM22 24h6v6h-6z" fill="currentColor"/></svg>
+              <div><h2 id="canopy-tree-title">P2MR explorer</h2><p>Hashcover · Either leaf can spend this output.</p></div>
+            </div>
+            <button type="button" class="secondary canopy-inspect-button" id="canopy-find-tx">Inspect transaction</button>
+          </div>
+          <div class="canopy-lab-layout">
+            <section class="canopy-tree" id="canopy-tree" aria-label="Selected address TapTree"></section>
+            <section class="canopy-watch" aria-labelledby="canopy-watch-title">
+              <div class="canopy-watch-header"><h3 id="canopy-watch-title">Watched addresses</h3><span id="canopy-watch-count"></span></div>
+              <div class="canopy-watch-controls">
+                <label class="canopy-sr-only" for="canopy-address-query">Find a watched address</label>
+                <input type="search" id="canopy-address-query" placeholder="Find an address or index" spellcheck="false">
+                <label class="canopy-sr-only" for="canopy-address-filter">Filter watched addresses</label>
+                <select id="canopy-address-filter"><option value="all">All addresses</option><option value="receive">Receive</option><option value="change">Change</option><option value="used">Used</option></select>
+              </div>
+              <ul id="canopy-addresses" aria-label="Watched addresses"></ul>
+            </section>
+          </div>
+        </section>
+        <section class="canopy-mempool" aria-labelledby="canopy-mempool-title">
+          <div class="canopy-mempool-header">
+            <div><h2 id="canopy-mempool-title">Mempool <span id="canopy-pending-count"></span></h2><p class="fine" id="canopy-mempool-note">No pending wallet transactions.</p></div>
+            <div id="canopy-pending-total"></div>
+          </div>
+          <ul id="canopy-mempool-list" aria-label="Pending wallet transactions"></ul>
+        </section>
+      </section>
       <section class="activity" aria-labelledby="activity-title"><div class="activity-head"><h2 id="activity-title">Activity</h2><a href="https://mempool.shrincsnet.com/" target="_blank" rel="noopener noreferrer">Network explorer ↗</a></div><p id="activity-empty" class="empty">Sync your wallet to see transactions here.</p><ul id="activity-list"></ul></section>
     </section>
   </main>
@@ -61,6 +94,13 @@
   <dialog id="wallet-dialog" aria-labelledby="dialog-title">
     <div class="modal-head"><h2 id="dialog-title"></h2><button class="close" type="button" aria-label="Close dialog">×</button></div>
     <div id="dialog-content"></div>
+  </dialog>
+  <dialog id="canopy-inspector" aria-labelledby="canopy-inspector-title">
+    <div class="modal-head canopy-inspector-head">
+      <h2 id="canopy-inspector-title">Transaction witness</h2>
+      <button type="button" class="close" id="canopy-inspector-close" aria-label="Close witness inspector">×</button>
+    </div>
+    <div id="canopy-inspector-body"></div>
   </dialog>
   <noscript><p class="notice">Enable JavaScript to run the wallet's WebAssembly engine.</p></noscript>
 </body>

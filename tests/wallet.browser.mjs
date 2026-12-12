@@ -47,6 +47,7 @@ function fundingOutput(address) {
 }
 
 async function mockExplorer(page) {
+  await page.routeWebSocket('wss://shrincsnet.com/electrum-websocket', ws => ws.close());
   await page.route('https://mempool.shrincsnet.com/api/**', async route => {
     const { pathname } = new URL(route.request().url());
     const addressMatch = pathname.match(/^\/api\/address\/([^/]+)(.*)$/);
@@ -100,17 +101,22 @@ try {
     await mobile.close();
   }
   await create.click();
-  const reveal = page.getByText('Reveal 12 recovery words', {exact: true});
-  await reveal.click();
+  await page.getByRole('heading', {name: 'Wallet overview'}).waitFor();
+  await page.getByText('Session only', {exact: false}).waitFor();
+  if (process.env.CANOPY_SHOTS) {
+    await page.screenshot({path: join(process.env.CANOPY_SHOTS, 'canopy-one-click.png'), fullPage: true});
+  }
+  assert.equal(await page.getByRole('dialog').isVisible(), false);
+  assert.equal(await page.evaluate(() => localStorage.getItem('shrincsnet-wallet:v1')), null);
+  await page.getByRole('button', {name: 'Settings'}).click();
+  await page.getByRole('button', {name: 'Show recovery phrase'}).click();
+  await page.getByText('Reveal 12 recovery words', {exact: true}).click();
   await page.locator('.words li').first().waitFor();
   const words = await page.locator('.words li').allTextContents();
   assert.equal(words.length, 12);
-  await page.getByText('Hide recovery words', {exact: true}).click();
-  await page.locator('.words li').first().waitFor({state: 'detached'});
-  const challenge = page.getByLabel(/Confirm recovery word/);
-  const prompt = await challenge.locator('..').textContent();
-  await challenge.fill(words[Number(prompt.match(/\d+/)[0]) - 1]);
-  await page.getByRole('button', {name: 'Confirm backup'}).click();
+  await page.getByRole('button', {name: 'Close dialog'}).click();
+  await page.getByRole('button', {name: 'Settings'}).click();
+  await page.getByRole('button', {name: 'Save encrypted wallet'}).click();
 
   const password = 'Canopy integration test only';
   await page.getByLabel(/Wallet password/).fill(password);
@@ -152,6 +158,17 @@ try {
     await page.setViewportSize({width: 1440, height: 960});
   }
 
+  await page.getByRole('button', {name: 'Settings'}).click();
+  await page.getByRole('button', {name: 'Export watch-only descriptors'}).click();
+  const descriptorDownload = page.waitForEvent('download');
+  await page.getByRole('button', {name: 'Download descriptors'}).click();
+  const descriptors = (await readFile(await (await descriptorDownload).path(), 'utf8')).trim().split('\n');
+  assert.equal(descriptors.length, 2);
+  assert.notEqual(descriptors[0], descriptors[1]);
+  assert.ok(descriptors.every(descriptor => /^mr\(.+#[a-z0-9]{8}$/.test(descriptor)));
+  assert.ok(descriptors.every(descriptor => !descriptor.includes('tprv')));
+  await page.getByRole('button', {name: 'Close dialog'}).click();
+
   for (const mode of ['schnorr', 'shrincs']) {
     await page.getByRole('button', {name: 'Send test coins'}).click();
     await page.getByLabel('Recipient address').fill(mode === 'shrincs' ? destination.toUpperCase() : destination);
@@ -160,10 +177,38 @@ try {
     await page.getByRole('button', {name: 'Review transaction'}).click();
     await page.getByRole('heading', {name: 'Review transaction'}).waitFor();
     assert.equal(broadcast, 0);
-    await page.getByRole('button', {name: 'Sign transaction'}).click();
+    if (mode === 'schnorr') {
+      await page.getByText('Partially signed transaction (PSBT)', {exact: true}).click();
+      const unsignedDownload = page.waitForEvent('download');
+      await page.getByRole('button', {name: 'Download unsigned PSBT'}).click();
+      const unsigned = (await readFile(await (await unsignedDownload).path(), 'utf8')).trim();
+      assert.match(unsigned, /^cHNidP/);
+      await page.getByRole('button', {name: 'Import signed PSBT'}).click();
+      await page.getByLabel('Base64 PSBT').fill(unsigned);
+      await page.getByRole('button', {name: 'Verify signed PSBT'}).click();
+      await page.getByRole('alert').filter({ hasText: /needs a signature/ }).waitFor();
+      const signed = await page.evaluate(async ({destination, funding, budget}) => {
+        const { invoke } = await import('./engine.js');
+        return invoke({
+          op: 'sign', address: destination, amount: 50_000, rate: 2, mode: 'schnorr', changeIndex: 0,
+          coins: [{ txid: funding.txid, raw: funding.raw, value: budget, branch: 0, index: 0, vout: 0 }]
+        });
+      }, { destination, funding, budget });
+      await page.getByLabel('Base64 PSBT').fill(signed.psbt);
+      await page.getByRole('button', {name: 'Verify signed PSBT'}).click();
+    } else {
+      await page.getByRole('button', {name: 'Sign transaction'}).click();
+    }
     await page.getByRole('heading', {name: 'Transaction signed'}).waitFor();
+    await page.getByRole('button', {name: 'Inspect witness'}).click();
+    await page.locator('#canopy-inspector').getByText('P2MR script path', {exact: true}).first().waitFor();
+    await page.getByRole('button', {name: 'Close witness inspector'}).click();
     assert.equal(broadcast, 0);
     if (mode === 'schnorr') {
+      const signedDownload = page.waitForEvent('download');
+      await page.getByRole('button', {name: 'Download signed PSBT'}).click();
+      const signedPsbt = (await readFile(await (await signedDownload).path(), 'utf8')).trim();
+      assert.match(signedPsbt, /^cHNidP/);
       await page.getByRole('button', {name: 'Close dialog'}).click();
       await page.getByRole('dialog').waitFor({state: 'hidden'});
     } else {
@@ -179,13 +224,12 @@ try {
   await recovered.getByRole('button', {name: 'Restore a test wallet'}).click();
   await recovered.getByLabel('Your 12 recovery words').fill(words.join(' '));
   await recovered.getByRole('button', {name: 'Restore wallet', exact: true}).click();
-  await recovered.getByRole('button', {name: 'Use for this session'}).click();
   await recovered.getByRole('heading', {name: 'Wallet overview'}).waitFor();
   const recoveredStorage = await recovered.evaluate(() => JSON.stringify(localStorage));
   assert.ok(!recoveredStorage.includes(words.join(' ')));
   await recovered.close();
   assert.deepEqual(errors, []);
-  console.log('Canopy Chromium integration passed. Encrypted reload, receiving QR, two signing routes, and one intercepted broadcast.');
+  console.log('Canopy Chromium integration passed. Encrypted reload, receiving QR, watch-only descriptors, PSBT import and export, two signing routes, and one intercepted broadcast.');
 } finally {
   await browser.close();
   await new Promise(resolve => server.close(resolve));

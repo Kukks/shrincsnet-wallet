@@ -1,5 +1,7 @@
 import * as wallet from './controller.js';
 import { qrSvg } from './qr.js';
+import { renderShowcase, clearShowcase } from './showcase.js';
+import { openSignedWitness } from './showcase.js';
 
 const byId = id => document.getElementById(id);
 const dialog = byId('wallet-dialog');
@@ -12,9 +14,10 @@ let synced = false;
 let state = null;
 let busy = false;
 let scanning = false;
-let setup = false;
 let paymentOpen = false;
 let generation = 0;
+let stopWatching;
+let updateReceive;
 
 function el(tag, text = '', className = '') {
   const node = document.createElement(tag);
@@ -65,11 +68,14 @@ function modal(title, ...items) {
 
 function lockedView() {
   ++generation;
+  stopWatching?.();
+  stopWatching = undefined;
+  updateReceive = undefined;
+  clearShowcase();
   scanning = false;
   paymentOpen = false;
   unlocked = false;
   synced = false;
-  setup = false;
   state = null;
   byId('welcome').hidden = false;
   byId('dashboard').hidden = true;
@@ -89,12 +95,13 @@ function lockedView() {
 }
 
 function dashboard() {
-  setup = false;
   unlocked = true;
   byId('welcome').hidden = true;
   byId('dashboard').hidden = false;
+  byId('session-reminder').hidden = saved;
   byId('open-settings').hidden = false;
   if (dialog.open) dialog.close();
+  watchVisible();
   refresh();
 }
 
@@ -152,42 +159,22 @@ function phraseDetails(words) {
   return details;
 }
 
-function backupSetup(words) {
-  setup = true;
-  const form = el('form');
-  const details = phraseDetails(words);
-  const position = 3 + crypto.getRandomValues(new Uint8Array(1))[0] % 7;
-  const answer = input('text', { required: true, autocomplete: 'off', spellcheck: false, autocapitalize: 'none' });
-  form.append(details, field(`Confirm recovery word ${position + 1}`, answer));
-  submit(form, 'Confirm backup', async () => {
-    const correct = words.split(/\s+/)[position];
-    if (answer.value.trim().toLowerCase() !== correct) throw new Error('That word does not match your recovery phrase.');
-    answer.value = '';
-    rememberSetup();
-  });
-  modal('Back up your test wallet', el('p', 'Write down the words in order. You’ll need them if this browser loses its wallet data.'), form);
-}
-
-function rememberSetup() {
-  setup = true;
+function saveDialog() {
   const form = el('form');
   const password = input('password', { minLength: 10, required: true, autocomplete: 'new-password' });
   const confirm = input('password', { minLength: 10, required: true, autocomplete: 'new-password' });
-  const optional = button('Use for this session', () => task(optional, async () => {
-    await wallet.save(null);
-    saved = false;
-    dashboard();
-  }));
   form.append(field('Wallet password (at least 10 characters)', password), field('Confirm password', confirm));
   const protect = submit(form, 'Save encrypted wallet', async () => {
     if (password.value !== confirm.value) throw new Error('The passwords do not match.');
     await wallet.save(password.value);
     password.value = confirm.value = '';
     saved = true;
-    dashboard();
+    byId('session-reminder').hidden = true;
+    dialog.close();
+    notice('Encrypted test wallet saved in this browser.');
   }, 'Encrypting…');
-  form.append(actions(protect, optional));
-  modal('Remember this wallet?', el('p', 'Encrypt the recovery phrase to unlock on this browser later, or keep it in memory for this session.'), form);
+  form.append(actions(protect));
+  modal('Save an encrypted test wallet', el('p', 'Use this password to unlock your test wallet on this browser.'), form);
 }
 
 function restoreDialog() {
@@ -198,7 +185,7 @@ function restoreDialog() {
   submit(form, 'Restore wallet', async () => {
     await wallet.restore(words.value.trim().toLowerCase().replace(/\s+/g, ' '));
     words.value = '';
-    rememberSetup();
+    dashboard();
   }, 'Restoring…');
   modal('Restore a test wallet', el('p', 'Enter your Canopy test phrase. Never enter a real wallet phrase.'), form);
 }
@@ -215,23 +202,6 @@ function unlockDialog() {
   modal('Unlock test wallet', form);
 }
 
-async function cancelSetup() {
-  const cancel = button('Discard setup', () => task(cancel, async () => {
-    await wallet.lock();
-    setup = false;
-    dialog.close();
-    lockedView();
-  }), 'danger');
-  const back = button('Keep setting up', () => dashboardFromSetup());
-  function dashboardFromSetup() {
-    task(back, async () => {
-      const phrase = await wallet.backup();
-      backupSetup(phrase);
-    });
-  }
-  modal('Discard this setup?', el('p', 'Your wallet will close. A recovery phrase is required to reopen it.'), actions(back, cancel));
-}
-
 async function refresh() {
   if (!unlocked || scanning) return;
   scanning = true;
@@ -245,22 +215,13 @@ async function refresh() {
       if (unlocked && attempt === generation) byId('chain-status').textContent = `Scanning ${scanned} addresses`;
     }});
     if (!unlocked || attempt !== generation) return;
-    state = snapshot;
-    synced = true;
-    byId('chain-status').textContent = `Synced at block ${sats(state.height)}`;
-    byId('balance').textContent = sats(state.spendable);
-    const pending = byId('pending');
-    pending.hidden = !state.pending;
-    pending.textContent = state.pending ? `${sats(state.pending)} sats pending` : '';
-    const hasActivity = state.spendable > 0 || state.balance > 0 || state.activity?.length > 0;
-    byId('guide-faucet').hidden = hasActivity;
-    byId('guide-spend').hidden = !hasActivity;
-    renderHistory(state.activity ?? []);
+    renderSnapshot(snapshot);
   } catch (error) {
     if (unlocked && attempt === generation) {
-      synced = false;
-      byId('chain-status').textContent = 'Sync unavailable';
-      notice(errorMessage(error), true);
+      if (!document.hidden) {
+        byId('chain-status').textContent = state ? 'Waiting for updated balance' : 'Sync unavailable';
+        notice(errorMessage(error), true);
+      }
     }
   } finally {
     if (attempt === generation) {
@@ -268,6 +229,40 @@ async function refresh() {
       refreshButton.disabled = false;
     }
   }
+}
+
+function watchVisible(immediate = false) {
+  if (!unlocked || document.hidden) {
+    stopWatching?.();
+    stopWatching = undefined;
+  } else if (!stopWatching) {
+    stopWatching = wallet.watchWallet({
+      immediate,
+      onSnapshot: renderSnapshot,
+      onError: () => { byId('chain-status').textContent = state ? 'Waiting for updated balance' : 'Sync unavailable'; }
+    });
+  }
+}
+
+function renderSnapshot(snapshot) {
+  state = snapshot;
+  synced = true;
+  const chainStatus = byId('chain-status');
+  chainStatus.textContent = `${state.live ? 'Live' : 'Auto-refresh'} · Block ${sats(state.height)}`;
+  chainStatus.title = state.live ? 'Updates from SHRINCSnet Electrum subscriptions' : 'Checks for new payments every 30 seconds';
+  byId('balance').textContent = sats(state.spendable);
+  const pending = byId('pending');
+  const mempool = state.activity.some(tx => !tx.confirmed);
+  pending.hidden = !mempool && !state.pending && !state.mempoolSpendable;
+  pending.textContent = state.pending > 0 ? `${sats(state.pending)} sats incoming · In mempool`
+    : state.pending < 0 ? `${sats(Math.abs(state.pending))} sats outgoing · In mempool`
+    : state.mempoolSpendable ? `${sats(state.mempoolSpendable)} sats awaiting confirmation` : 'Transactions awaiting confirmation';
+  const hasActivity = state.spendable > 0 || state.balance > 0 || state.activity.length > 0;
+  byId('guide-faucet').hidden = hasActivity;
+  byId('guide-spend').hidden = !hasActivity;
+  renderHistory(state.activity);
+  renderShowcase(snapshot);
+  updateReceive?.();
 }
 
 function renderHistory(activity) {
@@ -279,13 +274,16 @@ function renderHistory(activity) {
   for (const tx of activity) {
     const row = el('li', '', 'activity-row');
     const left = el('div');
-    const link = el('a', tx.delta < 0 ? 'Sent' : tx.delta > 0 ? 'Received' : 'Wallet transfer');
+    const link = el('a', tx.delta === null ? 'Transaction' : tx.delta < 0 ? 'Sent' : tx.delta > 0 ? 'Received' : 'Wallet transfer');
     link.href = wallet.explorerTx(tx.txid);
+    link.dataset.txid = tx.txid;
     link.target = '_blank';
     link.rel = 'noopener noreferrer';
-    left.append(link, el('span', tx.confirmed && tx.time ? new Date(tx.time * 1000).toLocaleDateString() : 'Awaiting confirmation'));
+    left.append(link, el('span', tx.confirmed ? (tx.time ? new Date(tx.time * 1000).toLocaleDateString() : 'On-chain')
+      : 'Awaiting confirmation'));
     const right = el('div');
-    right.append(el('strong', `${tx.delta > 0 ? '+' : ''}${sats(tx.delta)} sats`), el('span', tx.confirmed ? 'Confirmed' : 'Pending'));
+    right.append(el('strong', tx.delta === null ? 'Amount unavailable' : `${tx.delta > 0 ? '+' : ''}${sats(tx.delta)} sats`),
+      el('span', tx.confirmed ? 'Confirmed' : 'In mempool'));
     row.append(left, right);
     list.append(row);
   }
@@ -316,16 +314,42 @@ async function receiveDialog() {
   faucet.rel = 'noopener noreferrer';
   const status = el('p', '', 'fine');
   status.setAttribute('role', 'status');
+  const payment = el('p', '', 'notice receive-payment');
+  payment.setAttribute('role', 'status');
+  function updatePayment() {
+    if (!payment.isConnected) return;
+    const row = state?.watched.find(item => item.address === current);
+    const coin = row?.utxos.find(utxo => !utxo.confirmed && utxo.value > 0) ??
+      row?.utxos.find(utxo => utxo.confirmed && utxo.value > 0);
+    const funding = row?.history.find(tx => !tx.confirmed && tx.delta > 0) ??
+      (coin && !coin.confirmed ? { ...coin, delta: coin.value } : undefined) ??
+      row?.history.find(tx => tx.confirmed && tx.delta > 0) ??
+      (coin ? { ...coin, delta: coin.value } : undefined);
+    if (!funding) {
+      payment.textContent = 'Watching this address for incoming test coins.';
+      return;
+    }
+    const link = el('a', 'View transaction ↗');
+    link.href = wallet.explorerTx(funding.txid);
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    payment.replaceChildren(el('strong', `Received ${sats(funding.delta)} sats`),
+      document.createTextNode(funding.confirmed ? ' · Confirmed. ' : ' · Awaiting confirmation. '), link);
+  }
   function update(value) {
     current = value;
     address.textContent = value;
     qr.replaceChildren(qrSvg(value));
     faucet.href = wallet.faucetUrl(value);
     status.textContent = '';
+    wallet.watchAddress(value);
+    updatePayment();
   }
-  box.append(qr, address, actions(copy, next), faucet, status);
+  box.append(qr, address, actions(copy, next), faucet, status, payment);
   update(current);
   modal('Receive test coins', box);
+  updateReceive = updatePayment;
+  updatePayment();
 }
 
 function sendDialog(initial = {}) {
@@ -338,17 +362,24 @@ function sendDialog(initial = {}) {
   maxField.replaceChildren(max, document.createTextNode('Send maximum available'));
   maxField.className = 'check';
   const rate = input('number', {required: true, min: 1, max: 1000, step: 1, value: initial.rate ?? 2, inputMode: 'numeric'});
+  const pending = input('checkbox', { checked: initial.includeUnconfirmed ?? false });
+  const pendingField = field('Allow unconfirmed inputs', pending);
+  pendingField.replaceChildren(pending, document.createTextNode('Allow unconfirmed inputs'));
+  pendingField.className = 'check';
+  pendingField.hidden = !state?.mempoolSpendable;
   const mode = document.createElement('select');
   mode.add(new Option('Schnorr', 'schnorr'));
   mode.add(new Option('SHRINCS (larger signature)', 'shrincs'));
   mode.value = initial.mode ?? 'schnorr';
   max.addEventListener('change', () => { amount.disabled = max.checked; });
   amount.disabled = max.checked;
-  form.append(field('Recipient address', destination), field('Amount in sats', amount), maxField, field('Fee rate in sat/vB', rate), field('Signing method', mode));
+  form.append(field('Recipient address', destination), field('Amount in sats', amount), maxField,
+    pendingField, field('Fee rate in sat/vB', rate), field('Signing method', mode));
   submit(form, 'Review transaction', async () => {
     const entered = destination.value.trim();
     const address = entered === entered.toUpperCase() ? entered.toLowerCase() : entered;
-    const values = { address, amount: max.checked ? 0 : amount.valueAsNumber, rate: rate.valueAsNumber, mode: mode.value };
+    const values = { address, amount: max.checked ? 0 : amount.valueAsNumber, rate: rate.valueAsNumber,
+      mode: mode.value, includeUnconfirmed: !pendingField.hidden && pending.checked };
     reviewDialog(values, await wallet.quote(values));
   }, 'Estimating fees…');
   modal('Send test coins', el('p', 'Either signature can spend this input. SHRINCS signatures take more space and cost more in fees.', 'fine'), form);
@@ -373,9 +404,43 @@ function reviewDialog(values, quote) {
     signedDialog(await wallet.sign(), values, quote);
   }, 'Signing locally…'), 'primary');
   const body = el('div', '', 'fields');
-  body.append(el('div', values.address, 'address'), details, actions(button('Edit payment', () => sendDialog(values)), sign));
+  if (quote.pendingInputs) {
+    body.append(el('p', `This payment uses ${quote.pendingInputs} unconfirmed input${quote.pendingInputs === 1 ? '' : 's'}.`, 'notice'));
+  }
+  const psbtTools = el('details');
+  const exportDraft = button('Download unsigned PSBT', () => task(exportDraft, async () => {
+    downloadText(await wallet.exportPsbt(), 'canopy-unsigned.psbt.txt');
+  }, 'Checking funding…'));
+  const loadSigned = button('Import signed PSBT', () => importPsbtDialog(values, quote));
+  psbtTools.append(el('summary', 'Partially signed transaction (PSBT)'),
+    el('p', 'Only a signed PSBT that matches this reviewed payment and spending path can be imported. Exported files contain transaction and address information.', 'fine'),
+    actions(exportDraft, loadSigned));
+  body.append(el('div', values.address, 'address'), details, actions(button('Edit payment', () => sendDialog(values)), sign), psbtTools);
   paymentOpen = true;
   modal('Review transaction', body);
+}
+
+function importPsbtDialog(values, quote) {
+  const form = el('form');
+  const psbt = document.createElement('textarea');
+  Object.assign(psbt, {required: true, rows: 4, maxLength: 1_000_000, autocomplete: 'off', spellcheck: false, autocapitalize: 'none'});
+  form.append(field('Base64 PSBT', psbt));
+  const accept = submit(form, 'Verify signed PSBT', async () => {
+    const signed = await wallet.importPsbt(psbt.value.trim());
+    psbt.value = '';
+    signedDialog(signed, values, quote);
+  }, 'Verifying locally…');
+  form.append(actions(button('Back to review', () => reviewDialog(values, quote)), accept));
+  modal('Import signed PSBT', form);
+}
+
+function downloadText(text, name) {
+  const url = URL.createObjectURL(new Blob([text + '\n'], {type: 'text/plain'}));
+  const a = el('a');
+  a.href = url;
+  a.download = name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 function signedDialog(signed, values, quote) {
@@ -394,14 +459,9 @@ function signedDialog(signed, values, quote) {
     modal('Transaction submitted', el('p', 'Track confirmation in the network explorer.'), link);
     refresh();
   }, 'Broadcasting…'), 'primary');
-  const exportHex = button('Download signed hex', () => {
-    const url = URL.createObjectURL(new Blob([signed.hex + '\n'], {type: 'text/plain'}));
-    const a = el('a');
-    a.href = url;
-    a.download = `${signed.txid}.hex`;
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-  });
+  const exportHex = button('Download signed hex', () => downloadText(signed.hex, signed.txid + '.hex'));
+  const exportPsbt = button('Download signed PSBT', () => downloadText(signed.psbt, signed.txid + '.psbt.txt'));
+  const inspect = button('Inspect witness', () => task(inspect, () => openSignedWitness(signed), 'Loading witness…'));
   const body = el('div', '', 'fields');
   const id = el('div', signed.txid, 'address');
   id.setAttribute('aria-label', 'Signed transaction ID');
@@ -410,7 +470,7 @@ function signedDialog(signed, values, quote) {
     el('p', 'Payment ' + sats(quote.amount) + ' sats. Total debit ' + sats(quote.amount + quote.fee) + ' sats.'),
     el('div', values.address, 'address'),
     id,
-    actions(upload, exportHex)
+    actions(upload, exportHex, exportPsbt, inspect)
   );
   modal('Transaction signed', body);
 }
@@ -426,7 +486,16 @@ function settingsDialog() {
       dialog.close();
       lockedView();
     }));
-    rows.push(backup, lock);
+    const watch = button('Export watch-only descriptors', () => task(watch, async () => {
+      const descriptors = await wallet.watchDescriptors();
+      const save = button('Download descriptors', () => {
+        downloadText(descriptors.receiveDescriptor + '\n' + descriptors.changeDescriptor, 'canopy-watch-only.txt');
+      }, 'primary');
+      modal('Watch-only descriptors', el('p', 'The file contains the public receive descriptor on the first line and the public change descriptor on the second. Compatible software can derive your addresses from them. Share them only with wallets you trust.'), save);
+    }));
+    rows.push(backup, watch);
+    if (!saved) rows.push(button('Save encrypted wallet', saveDialog));
+    rows.push(lock);
   }
   const reset = button('Remove wallet from browser', () => {
     const remove = button('Remove wallet', () => task(remove, async () => {
@@ -443,8 +512,7 @@ function settingsDialog() {
 
 close.addEventListener('click', () => {
   if (busy) return;
-  if (setup) cancelSetup();
-  else if (paymentOpen) task(close, async () => {
+  if (paymentOpen) task(close, async () => {
     await wallet.cancelPayment();
     paymentOpen = false;
     dialog.close();
@@ -455,10 +523,17 @@ dialog.addEventListener('cancel', event => {
   event.preventDefault();
   close.click();
 });
-dialog.addEventListener('close', () => content.replaceChildren());
+dialog.addEventListener('close', () => {
+  updateReceive = undefined;
+  content.replaceChildren();
+});
+document.addEventListener('visibilitychange', () => watchVisible(true));
 
 const create = byId('create');
-create.addEventListener('click', () => task(create, async () => backupSetup((await wallet.create()).words), 'Creating test wallet…'));
+create.addEventListener('click', () => task(create, async () => {
+  await wallet.create();
+  dashboard();
+}, 'Creating test wallet…'));
 byId('restore').addEventListener('click', restoreDialog);
 byId('unlock').addEventListener('click', unlockDialog);
 byId('refresh').addEventListener('click', refresh);
