@@ -269,6 +269,7 @@ export async function openWalletScanner({ signal, onChange } = {}) {
   let connection = 0;
   let lastPing = 0;
   let socket;
+  let connecting;
   let retryAfter = 0;
 
   function notify(method, params) {
@@ -293,30 +294,42 @@ export async function openWalletScanner({ signal, onChange } = {}) {
     }
   }
 
-  async function connect() {
+  function connect() {
+    if (connecting) return connecting;
     if (open || Date.now() < retryAfter) return;
+    connecting = openConnection().finally(() => { connecting = undefined; });
+    return connecting;
+  }
+
+  async function openConnection() {
+    let candidate;
+    let closed = false;
     try {
-      socket = await connectElectrum(notify, () => {
+      candidate = await connectElectrum(notify, () => {
+        closed = true;
         open = false;
         retryAfter = Date.now() + 30_000;
         subscriptions.clear();
         snapshots.clear();
         if (ready && !signal?.aborted) onChange?.([]);
       }, signal);
-      const [genesis, activation, tip] = await socket.batch([
+      socket = candidate;
+      const [genesis, activation, tip] = await candidate.batch([
         ["blockchain.block.header", [0]], ["blockchain.block.header", [HASHCOVER_HEIGHT]],
         [headerMethod, []]
       ]);
       if (await headerHash(genesis) !== GENESIS || await headerHash(activation) !== HASHCOVER_BLOCK) {
         throw new Error("Electrum did not match the pinned SHRINCSnet chain.");
       }
+      signal?.throwIfAborted();
+      if (closed) return;
       notify(headerMethod, [tip]);
       open = true;
       ready = true;
       connection++;
       lastPing = Date.now();
     } catch (error) {
-      socket?.close(error);
+      candidate?.close(error);
       retryAfter = Date.now() + 30_000;
       signal?.throwIfAborted();
     }

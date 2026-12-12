@@ -37,6 +37,16 @@ function fakeSocket(t, onSend) {
   return sockets;
 }
 
+const genesis = "0100000000000000000000000000000000000000000000000000000000000000000000003ba3edfd7a7b12b27ac72c3e67768f617fc81bc3888a51323a9fb8aa4b1e5e4a008f4d5fae77031e8ad22203";
+const activation = "0000002083fd5fc455f8beda229b9aae1b9ef88c7630f82d0c3b996aa6ce84de8601000058315e0dec52fb339ad2bcba83066002d9a6baefe14f9be642885dc5d9fd05f83a8a1c6bae77031ed2113800";
+
+function chainReply({ method, params }) {
+  if (method === "blockchain.block.header") return params[0] === 0 ? genesis : activation;
+  if (method === "blockchain.headers.subscribe") return { height: HASHCOVER_HEIGHT, hex: activation };
+  assert.equal(method, "blockchain.scripthash.subscribe");
+  return null;
+}
+
 test("matches concurrent Electrum replies by ID and delivers subscription notifications", async t => {
   const sockets = fakeSocket(t);
   const notifications = [];
@@ -134,4 +144,42 @@ test("an Electrum chain with a mismatched checkpoint falls back to the pinned ex
   assert.equal(sockets.length, 1);
   assert.equal(sockets[0].sent.length, 1);
   assert.deepEqual(new Set(requests), new Set(handlers.keys()));
+});
+
+test("concurrent scans and refresh share one verified Electrum reconnect after backoff", async t => {
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  t.mock.method(globalThis, "fetch", () => assert.fail("Unexpected HTTP fallback"));
+  const sockets = fakeSocket(t, (socket, calls) => {
+    socket.reply(calls.map(call => ({ id: call.id, result: chainReply(call) })));
+  });
+  const scanner = await openWalletScanner();
+  t.after(() => scanner.close());
+  assert.equal(scanner.live, true);
+  sockets[0].close();
+  assert.equal(scanner.live, false);
+
+  now += 29_999;
+  await scanner.refresh();
+  assert.equal(sockets.length, 1);
+
+  now += 1;
+  const address = "tb1zd8qd9ha9sult899pgpjqd7lqwfnsjkta98djs533e084rcpuhhpqye7xhs";
+  const [first, second] = await Promise.all([scanner.scan([address]), scanner.scan([address]), scanner.refresh()]);
+  assert.equal(sockets.length, 2);
+  assert.equal(scanner.connection, 2);
+  assert.equal(scanner.live, true);
+  assert.equal(first[0].used, false);
+  assert.deepEqual(second, first);
+  assert.equal(sockets[1].sent.filter(batch => batch[0].method === "blockchain.block.header").length, 1);
+});
+
+test("a socket closed after the chain header replies does not become live", async t => {
+  fakeSocket(t, (socket, calls) => {
+    socket.reply(calls.map(call => ({ id: call.id, result: chainReply(call) })));
+    socket.close();
+  });
+  const scanner = await openWalletScanner();
+  assert.equal(scanner.live, false);
+  assert.equal(scanner.connection, 0);
 });

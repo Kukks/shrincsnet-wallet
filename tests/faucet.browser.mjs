@@ -172,7 +172,8 @@ try {
   await page.getByRole("heading", { name: "Wallet overview" }).waitFor();
   await page.getByText("Live · Block 2,040").waitFor({ timeout: 240_000 });
   assert.equal(evidence.subscriptions.size, 40);
-  assert.ok(evidence.batches.some(batch => batch.length === 40 && batch.every(method => method === "blockchain.scripthash.subscribe")));
+  const subscriptionBatches = evidence.batches.filter(batch => batch.every(method => method === "blockchain.scripthash.subscribe"));
+  assert.deepEqual(subscriptionBatches.map(batch => batch.length), [1, 39]);
   assert.equal(evidence.rows, 0);
   const toast = page.locator("#payment-toast");
   assert.equal(await toast.isVisible(), false);
