@@ -16,7 +16,7 @@ python -m http.server 8150 --bind 127.0.0.1 --directory dist
 
 Open [the local wallet](http://127.0.0.1:8150/). The build fetches a pinned [NBitcoin fork revision](https://github.com/Kukks/NBitcoin/tree/c858c375a6c806da63beac4cdeedbece12caa627) based on [NBitcoin PR #1399](https://github.com/MetacoSA/NBitcoin/pull/1399). GitHub Actions publishes the same `dist/` layout to GitHub Pages.
 
-The release build compiles .NET ahead of time to speed up SHRINCS key generation. In headless Chromium on a Windows desktop, generating the first 40 unique receive and change keys took about 22 seconds with this build and 78 seconds with the interpreter. One new key took about 0.54 seconds with ahead-of-time compilation. These measurements exclude network discovery. The runtime payload is about 12 MB with gzip in this test build. Actual transfer size and key generation time vary by host and device.
+The release build compiles .NET ahead of time to speed up SHRINCS key generation. In a single-worker Chromium measurement on Windows, generating the first 40 unique receive and change keys took about 22 seconds with ahead-of-time compilation and 78 seconds with the interpreter. One new key took about 0.54 seconds with ahead-of-time compilation. These measurements exclude network discovery. The runtime payload is about 12 MB with gzip in this test build. Actual transfer size and key generation time vary by host and device.
 
 Run the JavaScript unit and integration tests with Node.js 24.
 
@@ -36,7 +36,9 @@ Settings can show the recovery words, close the session, remove the saved wallet
 
 Canopy encrypts its saved dashboard data in this browser and keeps a separate copy for each recovery profile. Closing the session hides the dashboard until you reopen the wallet. **Remove wallet from browser** clears the saved views for both profiles. Adding password protection clears the views associated with the previous vault.
 
-Discovery uses a gap of 20 unused addresses on each branch and scans through this browser's saved issuance positions. [Recovery limits](docs/recovery-v1.md#recover-or-watch)
+Discovery uses a gap of 20 unused addresses on each branch and scans through this browser's saved issuance positions. Canopy v2 starts monitoring its current receive address while filling the rest of the address gap. A newly created wallet can display the receive address and incoming payments during discovery. Restored wallets check history to choose the first unused receive address. Payment review waits for the full scan. [Recovery limits](docs/recovery-v1.md#recover-or-watch)
+
+On supported devices, short-lived, same-origin Web Workers share the signer’s native WASM download, initialize the active Canopy v2 test profile from the recovery phrase, and return authenticated batches of public keys to the signer. Canopy closes the helpers after discovery or cancellation, and the signer can finish deriving addresses on its own if a helper fails.
 
 Settings exports public Hashcover descriptors. Canopy v2 exports one fixed descriptor per watched address, ordered by receive index and then change index. Export again to give a watcher a longer range. Canopy v1 exports two ranged descriptors, one for each branch. Keep these exports private to avoid linking your addresses.
 
@@ -81,3 +83,13 @@ node tests/faucet.browser.mjs dist
 node tests/showcase.browser.mjs dist
 node tests/coins.browser.mjs dist
 ```
+
+### Measure initial discovery
+
+Run the benchmark with the same Playwright installation. Pass two built directories to compare them or one to measure that build.
+
+```sh
+node scripts/bench-discovery.mjs path/to/baseline-dist dist
+```
+
+The benchmark uses a fixed public v2 mnemonic, real Chromium WASM workers, and synthetic Electrum and explorer responses. It measures the first QR, first subscription, all 40 address derivations and subscriptions, and full sync from wallet creation and again on reload. It compares a digest of the 40 script hashes across builds and reports peak workers, native WASM requests and downloads, and uncompressed framework traffic over localhost. `CANOPY_BENCH_RUNS` sets the number of samples per device hint. `CANOPY_BENCH_DEVICES` defaults to `1/8,8/8,8/2` and sets the reported core count and memory in GB without throttling the host or limiting its memory.

@@ -4,6 +4,7 @@ import * as vault from "./vault.js";
 import * as demoVault from "./demo-vault.js";
 import { createAddressCache, clearAddressCache } from "./address-cache.js";
 import { createSnapshotCache, clearSnapshotCache } from "./snapshot-cache.js";
+import { createDerivationPool } from "./derivation-pool.js";
 
 export const { explorerTx, faucetUrl } = net;
 
@@ -19,6 +20,7 @@ const BATCH = 20;
 const HD_BATCH = 4;
 const WATCH_BATCH = 40;
 const POLL_INTERVAL = 30_000;
+const FIRST_ADDRESS_POLL_INTERVAL = 4_000;
 let epoch = 0;
 let session;
 let transition = Promise.resolve();
@@ -370,31 +372,82 @@ export async function backup() {
   return unlocked().words;
 }
 
-async function storedAddress(wallet, branch, index) {
+async function storedAddress(wallet, branch, index, run) {
   const addresses = wallet.addresses[branch];
   if (!addresses.has(index)) {
     const batch = wallet.profile === "v2" ? HD_BATCH : BATCH;
     const start = index - index % batch;
     const pending = wallet.derivations[branch];
-    if (!pending.has(start)) {
+    let active = pending.get(start);
+    if (!active || active.signal?.aborted) {
       const count = Math.min(batch, LIMIT - start);
-      pending.set(start, deriveAddresses(wallet, branch, start, count).finally(() => pending.delete(start)));
+      const request = wallet.profile === "v2" ? fillAddressBatch(wallet, branch, start, count, run)
+        : deriveAddresses(wallet, branch, start, count, { signal: run?.signal });
+      active = { signal: run?.signal, request: request.finally(() => {
+        if (pending.get(start) === active) pending.delete(start);
+      }) };
+      pending.set(start, active);
     }
-    await pending.get(start);
+    await active.request;
   }
   return addresses.get(index);
 }
 
-async function deriveAddresses(wallet, branch, start, count) {
-  const cached = await wallet.cache?.read(branch, start, count);
+async function deriveAddresses(wallet, branch, start, count, { cached, pool, signal, persist = true } = {}) {
   current(wallet);
+  signal?.throwIfAborted();
   const request = { op: "addresses", branch, start, count };
   if (cached) request.cache = cached;
-  const result = await invoke(request);
+  const result = await (pool ? pool.derive(request) : invoke(request));
   current(wallet);
+  signal?.throwIfAborted();
   if (!Array.isArray(result.addresses) || result.addresses.length !== count) throw new Error("Invalid signer address batch.");
   result.addresses.forEach((address, offset) => wallet.addresses[branch].set(start + offset, address));
-  if (result.cache && result.cache !== cached) void wallet.cache?.write(branch, start, count, result.cache);
+  if (persist && result.cache && result.cache !== cached) void wallet.cache?.write(branch, start, count, result.cache);
+}
+
+function priorityReceive(wallet, index) {
+  const start = index - index % HD_BATCH;
+  if (wallet.firstDerivation?.index === index) return wallet.firstDerivation;
+  const active = wallet.derivations[0].get(start);
+  if (wallet.addresses[0].has(index) || (active && !active.signal?.aborted)) {
+    return { index, address: storedAddress(wallet, 0, index) };
+  }
+  const count = Math.min(HD_BATCH, LIMIT - start);
+  const address = (async () => {
+    const cached = await wallet.cache?.read(0, start, count);
+    if (cached) await deriveAddresses(wallet, 0, start, count, { cached });
+    else await deriveAddresses(wallet, 0, index, 1, { persist: false });
+    return wallet.addresses[0].get(index);
+  })().finally(() => {
+    if (wallet.firstDerivation === first) wallet.firstDerivation = undefined;
+  });
+  const first = { index, start, address };
+  wallet.firstDerivation = first;
+  return first;
+}
+
+async function fillAddressBatch(wallet, branch, start, count, run) {
+  const first = wallet.firstDerivation;
+  const cached = branch === 0 && first?.start === start ? undefined : await wallet.cache?.read(branch, start, count);
+  await first?.address;
+  const { pool, signal } = run ?? {};
+  if (cached) return deriveAddresses(wallet, branch, start, count, { cached, signal });
+
+  const parts = [];
+  for (let index = start; index < start + count; index++) {
+    if (wallet.addresses[branch].has(index)) continue;
+    const previous = parts.at(-1);
+    if (previous && previous.start + previous.count === index) previous.count++;
+    else parts.push({ start: index, count: 1 });
+  }
+  const full = parts[0]?.count === count;
+  await Promise.all(parts.map(part => deriveAddresses(wallet, branch, part.start, part.count,
+    { pool, signal, persist: full })));
+  if (!full && parts.length && wallet.cache) {
+    // Export the aligned cache from the signer's already-derived keys.
+    await deriveAddresses(wallet, branch, start, count, { signal });
+  }
 }
 
 export async function prepareFreshReceive() {
@@ -402,11 +455,8 @@ export async function prepareFreshReceive() {
   if (wallet.profile !== "v2" || !wallet.fresh) return;
   const index = cursor(wallet, 0);
   if (index > MAX_ISSUED) return;
-  if (!wallet.addresses[0].has(index)) {
-    await deriveAddresses(wallet, 0, index, 1);
-  }
+  const address = await priorityReceive(wallet, index).address;
   current(wallet);
-  const address = wallet.addresses[0].get(index);
   net.faucetUrl(address);
   return address;
 }
@@ -437,6 +487,7 @@ function stopScanner(wallet) {
 
 function flagChanged(wallet, addresses) {
   for (const address of addresses) wallet.dirty.set(address, ++wallet.revision);
+  wallet.firstChange?.(addresses);
   wallet.watcher?.queue();
 }
 
@@ -453,28 +504,113 @@ function scanner(wallet) {
   return wallet.scanner;
 }
 
-async function collect(wallet, source, rows, batch, run, onProgress) {
+function watchFirstAddress(wallet, run, rows, priority, { onFirstAddress, onFirstPayment }) {
+  const { index } = priority;
+  let address, source, revision, connection, live, inflight, timer;
+  let version = 0;
+  let stopped = false;
+  let shown;
+
+  function stable() {
+    return revision === wallet.dirty.get(address) && connection === source.connection && live === source.live;
+  }
+
+  function schedule(delay) {
+    if (stopped || run.signal.aborted) return;
+    clearTimeout(timer);
+    timer = setTimeout(() => refresh().catch(() => {}), delay);
+  }
+
+  async function read() {
+    const previousRevision = wallet.dirty.get(address);
+    const previousConnection = source.connection;
+    const [data] = await source.scan([address], { fresh: run.fresh && !version });
+    const [, chain] = await run.ready;
+    current(wallet);
+    run.signal.throwIfAborted();
+    const row = { address, branch: 0, index, ...data };
+    const liveChanged = live !== source.live;
+    revision = previousRevision;
+    connection = previousConnection;
+    live = source.live;
+    if (!version) run.scanned++;
+    rows.set(address, row);
+    version++;
+    if (!wallet.fresh || index !== cursor(wallet, 0)) return;
+    if (liveChanged) onFirstAddress?.(address, { live });
+    if (!onFirstPayment) return;
+    const funded = row.utxos.some(coin => coin.value > 0);
+    if (!shown && !funded) return;
+    const status = JSON.stringify([row.confirmed, row.pending, live, row.utxos.map(coin =>
+      [outpoint(coin), coin.value, coin.confirmed]).sort()]);
+    if (status === shown) return;
+    shown = status;
+    onFirstPayment({ ...row, height: live ? source.height : chain.height, live, id: wallet.id });
+  }
+
+  function refresh() {
+    clearTimeout(timer);
+    if (inflight) return inflight;
+    inflight = read().then(() => {
+      if (!stable()) schedule(0);
+      else if (!source.live) schedule(FIRST_ADDRESS_POLL_INTERVAL);
+    }, error => {
+      schedule(source.live ? 1_200 : FIRST_ADDRESS_POLL_INTERVAL);
+      throw error;
+    }).finally(() => { inflight = undefined; });
+    return inflight;
+  }
+
+  function changed(addresses) {
+    if (address && (addresses.includes(address) || (version && !stable()))) schedule(0);
+  }
+  wallet.firstChange = changed;
+  const initial = Promise.all([priority.address, run.source]).then(async ([target, scanner]) => {
+    current(wallet);
+    run.signal.throwIfAborted();
+    address = target;
+    source = scanner;
+    // A verified socket may subscribe before the explorer check returns.
+    if (!source.live) await run.ready;
+    run.signal.throwIfAborted();
+    await refresh();
+  });
+  return {
+    index, initial,
+    get version() { return version; },
+    get dirty() { return [address, revision]; },
+    async settle() {
+      await initial;
+      while (inflight || !stable()) await refresh();
+    },
+    stop() {
+      stopped = true;
+      clearTimeout(timer);
+      if (wallet.firstChange === changed) wallet.firstChange = undefined;
+    }
+  };
+}
+
+async function collect(wallet, rows, batch, run, onProgress) {
   current(wallet);
   run.signal.throwIfAborted();
   const missing = ({ branch, index }) => !wallet.addresses[branch].has(index);
   const pending = wallet.profile === "v2" ? batch.filter(missing) : [];
   const deriving = pending.length;
   if (deriving) onProgress?.({ scanned: run.scanned, deriving, derived: 0 });
-  const targets = [];
-  const groupSize = deriving ? HD_BATCH : batch.length;
   let derived = 0;
-  for (let offset = 0; offset < batch.length; offset += groupSize) {
-    const group = batch.slice(offset, offset + groupSize);
-    targets.push(...await Promise.all(group.map(async ({ branch, index }) => ({
-      branch, index, address: await storedAddress(wallet, branch, index)
-    }))));
+  const targets = await Promise.all(batch.map(async ({ branch, index }) => {
+    const address = await storedAddress(wallet, branch, index, run);
     run.signal.throwIfAborted();
     const ready = deriving - pending.filter(missing).length;
     if (ready > derived) {
       derived = ready;
       onProgress?.({ scanned: run.scanned, deriving, derived });
     }
-  }
+    return { branch, index, address };
+  }));
+  const [[source]] = await Promise.all([run.ready, run.first?.initial]);
+  current(wallet);
   run.signal.throwIfAborted();
   if (deriving) onProgress?.({ scanned: run.scanned, checking: targets.length });
   const data = await source.scan(targets.map(row => row.address), { fresh: run.fresh });
@@ -485,10 +621,10 @@ async function collect(wallet, source, rows, batch, run, onProgress) {
   onProgress?.({ scanned: run.scanned });
 }
 
-async function discover(wallet, source, rows, run, onProgress) {
+async function discover(wallet, rows, run, onProgress) {
   const index = [0, 0];
-  const lastUsed = [-1, -1];
   for (;;) {
+    const lastUsed = [-1, -1];
     for (const row of rows.values()) {
       if (row.used) lastUsed[row.branch] = Math.max(lastUsed[row.branch], row.index);
     }
@@ -499,40 +635,81 @@ async function discover(wallet, source, rows, run, onProgress) {
       const end = batch.length + WATCH_BATCH / 2;
       while (index[branch] < stop && batch.length < end) {
         const i = index[branch]++;
+        if (branch === 0 && i === run.first?.index) continue;
         if (!rows.has(wallet.addresses[branch].get(i))) batch.push({ branch, index: i });
       }
     }
-    if (!batch.length) return lastUsed;
-    await collect(wallet, source, rows, batch, run, onProgress);
+    if (batch.length) await collect(wallet, rows, batch, run, onProgress);
+    else {
+      const version = run.first?.version;
+      await run.first?.settle();
+      if (version === run.first?.version) return lastUsed;
+    }
   }
 }
 
-async function snapshotWallet(wallet, { onProgress, fast, scannerPromise, signal }) {
-  const run = { signal, scanned: 0, fresh: !fast };
-  const source = await scannerPromise;
-  signal.throwIfAborted();
-  await source.refresh();
-  current(wallet);
-  run.signal.throwIfAborted();
-  const initialCheck = wallet.rows.size === 0;
-  const chain = !source.live || !fast || initialCheck
-    ? await net.networkStatus({ fresh: !fast || initialCheck }) : null;
-  current(wallet);
-  signal.throwIfAborted();
-  const dirty = new Map(wallet.dirty);
+async function snapshotWallet(wallet, options) {
+  const { onProgress, fast, scannerPromise, signal } = options;
+  const stop = new AbortController();
+  const run = { signal: AbortSignal.any([signal, stop.signal]), scanned: 0, fresh: !fast };
   const rows = new Map(wallet.rows);
-  const resubscribe = source.live && (wallet.lastScanner !== source || wallet.lastConnection !== source.connection);
-  const batch = [...rows.values()].filter(row => !fast || resubscribe || dirty.has(row.address));
-  if (fast && !source.live) {
-    const cursors = readCursors(wallet.id);
-    for (const row of rows.values()) {
-      if (row.index <= cursors[row.branch] && !batch.includes(row)) batch.push(row);
+  const dirty = new Map(wallet.dirty);
+  const initialCheck = wallet.rows.size === 0;
+  run.source = scannerPromise.then(async source => {
+    run.signal.throwIfAborted();
+    await source.refresh();
+    current(wallet);
+    run.signal.throwIfAborted();
+    return source;
+  });
+  run.ready = run.source.then(async source => {
+    const chain = !source.live || !fast || initialCheck
+      ? await net.networkStatus({ fresh: !fast || initialCheck }) : null;
+    current(wallet);
+    run.signal.throwIfAborted();
+    return [source, chain];
+  });
+  void run.ready.catch(() => {});
+  try {
+    if (wallet.profile === "v2") {
+      run.pool = createDerivationPool({ words: wallet.words, id: wallet.id, invoke, signal: run.signal });
+      const index = cursor(wallet, 0);
+      if (initialCheck && index <= MAX_ISSUED) {
+        run.first = watchFirstAddress(wallet, run, rows, priorityReceive(wallet, index), options);
+      }
     }
+    const discovery = async () => {
+      if (!initialCheck) {
+        const [source] = await run.ready;
+        const resubscribe = source.live && (wallet.lastScanner !== source || wallet.lastConnection !== source.connection);
+        const batch = [...rows.values()].filter(row => !fast || resubscribe || dirty.has(row.address));
+        if (fast && !source.live) {
+          const cursors = readCursors(wallet.id);
+          for (const row of rows.values()) {
+            if (row.index <= cursors[row.branch] && !batch.includes(row)) batch.push(row);
+          }
+        }
+        for (let offset = 0; offset < batch.length; offset += WATCH_BATCH) {
+          await collect(wallet, rows, batch.slice(offset, offset + WATCH_BATCH), run, onProgress);
+        }
+      }
+      return discover(wallet, rows, run, onProgress);
+    };
+    const [lastUsed, [source, chain]] = await Promise.all([discovery(), run.ready, run.first?.initial]);
+    run.first?.stop();
+    if (run.first) {
+      const [address, revision] = run.first.dirty;
+      dirty.set(address, revision);
+    }
+    return await finalizeSnapshot(wallet, rows, dirty, lastUsed, source, chain, run);
+  } finally {
+    run.first?.stop();
+    stop.abort();
+    run.pool?.close();
   }
-  for (let offset = 0; offset < batch.length; offset += WATCH_BATCH) {
-    await collect(wallet, source, rows, batch.slice(offset, offset + WATCH_BATCH), run, onProgress);
-  }
-  const lastUsed = await discover(wallet, source, rows, run, onProgress);
+}
+
+async function finalizeSnapshot(wallet, rows, dirty, lastUsed, source, chain, run) {
   current(wallet);
   run.signal.throwIfAborted();
   const height = source.live ? source.height : (chain ?? await net.networkStatus()).height;
@@ -540,7 +717,7 @@ async function snapshotWallet(wallet, { onProgress, fast, scannerPromise, signal
   run.signal.throwIfAborted();
   const index = cursor(wallet, 0, lastUsed[0] + 1);
   const changeIndex = cursor(wallet, 1, lastUsed[1] + 1);
-  const address = index <= MAX_ISSUED ? await storedAddress(wallet, 0, index) : null;
+  const address = index <= MAX_ISSUED ? await storedAddress(wallet, 0, index, run) : null;
   current(wallet);
   run.signal.throwIfAborted();
   const draft = { activity: new Map(), coins: new Map(), confirmed: 0, pending: 0,
@@ -598,7 +775,7 @@ async function snapshotWallet(wallet, { onProgress, fast, scannerPromise, signal
   };
 }
 
-export async function sync({ onProgress, fast = false } = {}) {
+export async function sync({ fast = false, ...callbacks } = {}) {
   const wallet = unlocked();
   if (wallet.syncing) return wallet.syncing;
   if (wallet.busy) throw new Error("Wait for the current payment action to finish.");
@@ -609,7 +786,7 @@ export async function sync({ onProgress, fast = false } = {}) {
     abort = () => reject(signal.reason);
     signal.addEventListener("abort", abort, { once: true });
   });
-  wallet.syncing = Promise.race([snapshotWallet(wallet, { onProgress, fast, scannerPromise, signal }), cancelled])
+  wallet.syncing = Promise.race([snapshotWallet(wallet, { ...callbacks, fast, scannerPromise, signal }), cancelled])
     .then(snapshot => {
       current(wallet);
       signal.throwIfAborted();
@@ -624,7 +801,7 @@ export async function sync({ onProgress, fast = false } = {}) {
   return wallet.syncing;
 }
 
-export function watchWallet({ onStart, onSnapshot, onError, immediate = false } = {}) {
+export function watchWallet({ onStart, onSnapshot, onError, immediate = false, ...syncCallbacks } = {}) {
   const wallet = unlocked();
   wallet.watcher?.stop();
   let stopped = false;
@@ -659,7 +836,7 @@ export function watchWallet({ onStart, onSnapshot, onError, immediate = false } 
     try {
       onStart?.();
       if (stopped || session !== wallet) return;
-      const snapshot = await sync({ fast: true });
+      const snapshot = await sync({ ...syncCallbacks, fast: true });
       if (!stopped && session === wallet) {
         onSnapshot?.(snapshot);
         updated = true;
@@ -724,7 +901,8 @@ export async function receiveAddress() {
   if (!wallet.fresh && !wallet.coins) throw new Error("Sync transaction history first to find a fresh receive address.");
   const index = cursor(wallet, 0);
   if (index > MAX_ISSUED) throw new Error("This wallet has no more receive addresses in its scan range.");
-  return storedAddress(wallet, 0, index);
+  return wallet.fresh && wallet.profile === "v2" ? priorityReceive(wallet, index).address :
+    storedAddress(wallet, 0, index);
 }
 
 export async function verifyFaucetAddress(address) {

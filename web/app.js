@@ -2,7 +2,7 @@ import * as wallet from './controller.js';
 import { qrSvg } from './qr.js';
 import { renderShowcase, clearShowcase } from './showcase.js';
 import { openSignedWitness } from './showcase.js';
-import { renderDashboard, resetDashboard, placeToast } from './dashboard.js';
+import { renderDashboard, renderFirstPayment, resetDashboard, clearFirstPayment, placeToast } from './dashboard.js';
 import { renderCoinControl, resetCoinControl, setCoinSource, coinSelection, coinPicker, clearCoinSelection } from './coins.js';
 import { getFaucetInfo, claimTestCoins } from './faucet.js';
 import './dialog-viewport.js';
@@ -17,6 +17,9 @@ let unlocked = false;
 let profile;
 let state = null;
 let firstReceiveAddress;
+let firstWatch;
+let firstPayment;
+let syncProgress;
 let busy;
 let scanning = false;
 let watching = false;
@@ -96,6 +99,7 @@ function lockedView() {
   profile = undefined;
   state = null;
   firstReceiveAddress = undefined;
+  firstWatch = firstPayment = syncProgress = undefined;
   byId('open-faucet').disabled = true;
   byId('welcome').hidden = false;
   byId('dashboard').hidden = true;
@@ -282,7 +286,7 @@ async function reopenWallet(open, release) {
 async function prepareReceive() {
   const attempt = generation;
   const address = await wallet.prepareFreshReceive().catch(() => undefined);
-  if (!unlocked || attempt !== generation || state || !address) return;
+  if (!unlocked || attempt !== generation || state || firstReceiveAddress || !address) return;
   firstReceiveAddress = address;
   renderSync();
   updateFaucet?.();
@@ -299,12 +303,13 @@ function renderSync() {
   label.dataset.sync = phase;
   label.toggleAttribute('data-updating', updating);
   label.textContent = state ? `${stale ? 'Saved' : state.live ? 'Live' : 'Auto-refresh'} · Block ${sats(state.height)}`
+    : firstWatch ? firstWatch.live ? 'Watching first address' : 'Checking first address'
     : updating ? 'Checking connection' : 'Sync unavailable';
   label.title = time ? `Last synced ${time.toLocaleString()}` : '';
   const savedTime = !time ? '' : time.toDateString() === new Date().toDateString()
     ? time.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
     : time.toLocaleDateString([], { month: 'short', day: 'numeric' });
-  const detailText = updating ? savedTime ? `Updating · ${savedTime}` : 'Updating…'
+  const detailText = updating ? syncProgress ?? (savedTime ? `Updating · ${savedTime}` : 'Updating…')
     : syncError ? savedTime ? `Update failed · ${savedTime}` : 'Update failed'
     : '';
   if (detail.textContent !== detailText) detail.textContent = detailText;
@@ -316,22 +321,52 @@ function renderSync() {
   updatePaymentControls?.();
 }
 
+function clearDiscovery() {
+  if (firstPayment) clearFirstPayment();
+  firstWatch = firstPayment = syncProgress = undefined;
+}
+
+function discoveryCallbacks(attempt) {
+  const current = () => unlocked && !state && attempt === generation;
+  return {
+    onProgress: ({ scanned, deriving, derived, checking }) => {
+      if (!current()) return;
+      syncProgress = deriving ? `Deriving ${derived}/${deriving} keys…`
+        : `Scanning ${scanned + (checking ?? 0)} addresses…`;
+      const detail = byId('sync-detail');
+      if (detail.textContent !== syncProgress) detail.textContent = syncProgress;
+    },
+    onFirstAddress: (address, { live }) => {
+      if (!current()) return;
+      firstReceiveAddress = address;
+      firstWatch = { address, live };
+      renderSync();
+      updateFaucet?.();
+    },
+    onFirstPayment: row => {
+      if (!current()) return;
+      firstPayment = { ...row, history: renderFirstPayment(row) };
+      updateReceive?.();
+    }
+  };
+}
+
 async function refresh() {
   if (!unlocked || scanning || watching) return;
   scanning = true;
   const attempt = generation;
+  clearDiscovery();
   renderSync();
   if (!state && !firstReceiveAddress) prepareReceive();
   try {
-    const snapshot = await wallet.sync({onProgress: ({ scanned, deriving, derived, checking }) => {
-      if (!unlocked || state || attempt !== generation) return;
-      byId('sync-detail').textContent = deriving
-        ? `Deriving ${derived}/${deriving} keys…` : `Scanning ${scanned + (checking ?? 0)} addresses…`;
-    }});
+    const snapshot = await wallet.sync(discoveryCallbacks(attempt));
     if (!unlocked || attempt !== generation) return;
     renderSnapshot(snapshot);
   } catch (error) {
-    if (unlocked && attempt === generation) syncError = errorMessage(error);
+    if (unlocked && attempt === generation) {
+      clearDiscovery();
+      syncError = errorMessage(error);
+    }
   } finally {
     if (attempt === generation) {
       scanning = false;
@@ -351,13 +386,16 @@ function watchVisible(immediate = false) {
     stopWatching?.();
     stopWatching = undefined;
     finishWatch();
+    firstWatch = undefined;
     if (unlocked) renderSync();
   } else if (!stopWatching) {
     const attempt = generation;
     stopWatching = wallet.watchWallet({
       immediate,
+      ...discoveryCallbacks(attempt),
       onStart: () => {
         if (attempt !== generation) return;
+        clearDiscovery();
         watching = true;
         if (verified()) watchDelay = setTimeout(() => {
           watchDelay = undefined;
@@ -373,6 +411,7 @@ function watchVisible(immediate = false) {
       onError: error => {
         if (attempt !== generation) return;
         finishWatch();
+        clearDiscovery();
         syncError = errorMessage(error);
         renderSync();
       }
@@ -387,6 +426,7 @@ function renderSnapshot(snapshot) {
   } else lastSyncAt = snapshot.cachedAt;
   state = snapshot;
   firstReceiveAddress = undefined;
+  firstWatch = firstPayment = syncProgress = undefined;
   renderDashboard(snapshot, unlocked);
   renderCoinControl(snapshot);
   if (unlocked) renderShowcase(snapshot);
@@ -582,6 +622,7 @@ function receiveDialog() {
   const status = el('p', '', 'fine');
   status.setAttribute('role', 'status');
   const payment = el('p', '', 'notice receive-payment');
+  payment.setAttribute('role', 'status');
   function updatePayment() {
     if (!payment.isConnected) return;
     if (fromPreview && (state?.cached || !current) && current !== state?.address) update(state?.address);
@@ -589,23 +630,26 @@ function receiveDialog() {
     copy.disabled = !current || busy?.node === copy;
     next.disabled = !paymentReady() || busy?.node === next;
     if (current && watched !== current && watchReceiveAddress(current)) watched = current;
-    const row = state?.watched.find(item => item.address === current);
+    const row = firstPayment?.address === current ? firstPayment : state?.watched.find(item => item.address === current);
     const coin = row?.utxos.find(utxo => !utxo.confirmed && utxo.value > 0) ??
       row?.utxos.find(utxo => utxo.confirmed && utxo.value > 0);
     const funding = row?.history.find(tx => !tx.confirmed && tx.delta > 0) ??
       (coin && !coin.confirmed ? { ...coin, delta: coin.value } : undefined) ??
       row?.history.find(tx => tx.confirmed && tx.delta > 0) ??
       (coin ? { ...coin, delta: coin.value } : undefined);
-    const stale = Boolean(state?.cached || syncError);
-    const signature = JSON.stringify([funding, stale, verified()]);
+    const watch = firstWatch?.address === current ? firstWatch : undefined;
+    const stale = Boolean(state?.cached || syncError && !watch);
+    const signature = JSON.stringify([funding, stale, verified(), watch?.live]);
     if (signature === paymentSignature) return;
     paymentSignature = signature;
     payment.toggleAttribute('data-funded', !!funding);
     payment.toggleAttribute('data-confirmed', !!funding?.confirmed);
     if (!funding) {
       payment.textContent = !current ? 'Canopy is checking your current receive address.'
-        : stale ? 'This address is ready. Payment status has yet to update.' : verified()
-        ? 'Watching this address for incoming test coins.' : 'Your address is ready. Canopy is still scanning for payments.';
+        : stale ? 'This address is ready. Payment status has yet to update.'
+        : verified() || watch?.live ? 'Watching this address for incoming test coins.'
+        : watch ? 'Checking this address for incoming test coins.'
+        : 'Your address is ready. Canopy is still scanning for payments.';
       return;
     }
     const link = el('a', 'View transaction ↗');
@@ -857,6 +901,9 @@ function switchProfileDialog(currentProfile) {
     stopWatching = undefined;
     scanning = false;
     finishWatch();
+    clearDiscovery();
+    firstReceiveAddress = undefined;
+    renderSync();
     try {
       await wallet.switchProfile(target, snapshot => {
         if (attempt !== generation) return;

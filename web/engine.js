@@ -1,6 +1,18 @@
 let worker;
+let derivationAsset;
 let sequence = 0;
 const pending = new Map();
+
+export function derivationWorkerCount() {
+    const { hardwareConcurrency = 0, deviceMemory } = globalThis.navigator ?? {};
+    if (typeof Worker !== "function" || hardwareConcurrency < 4 || deviceMemory < 4)
+        return 0;
+    return Math.min(deviceMemory >= 8 ? 3 : 1, Math.floor(hardwareConcurrency / 2) - 1);
+}
+
+export function getDerivationAsset() {
+    return derivationAsset;
+}
 
 function failWorker(activeWorker) {
     if (worker !== activeWorker)
@@ -8,6 +20,7 @@ function failWorker(activeWorker) {
 
     activeWorker.terminate();
     worker = undefined;
+    derivationAsset = undefined;
     for (const { reject } of pending.values())
         reject(new Error("The wallet engine stopped. Unlock the wallet to start again."));
     pending.clear();
@@ -23,6 +36,10 @@ function startWorker() {
     activeWorker.addEventListener("message", ({ data }) => {
         if (worker !== activeWorker)
             return;
+        if (data.derivationAsset) {
+            derivationAsset = data.derivationAsset;
+            return;
+        }
 
         const request = pending.get(data.id);
         if (!request)
@@ -38,12 +55,13 @@ function startWorker() {
 }
 
 export async function invoke(request) {
+    const shareAsset = !worker && derivationWorkerCount() > 0;
     const activeWorker = worker ??= startWorker();
     const id = ++sequence;
     return new Promise((resolve, reject) => {
         pending.set(id, { resolve, reject });
         try {
-            activeWorker.postMessage({ id, request });
+            activeWorker.postMessage({ id, request, shareAsset });
         } catch {
             pending.delete(id);
             reject(new Error("Could not send request to the wallet engine."));

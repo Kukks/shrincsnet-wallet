@@ -20,25 +20,24 @@ function node(tag, value = '', className = '') {
   return element;
 }
 
-function renderBalance(snapshot) {
-  const confirmed = snapshot.spendable;
-  const unconfirmed = snapshot.mempoolSpendable;
-  const reserved = (snapshot.reservedConfirmed ?? 0) + (snapshot.reservedUnconfirmed ?? 0);
+function renderBalance({ confirmed, unconfirmed, pending, reserved = 0, hasCoins = false, firstAddress = false }) {
+  byId('balance-label').textContent = firstAddress ? 'First address balance' : 'Wallet balance';
   const amount = byId('balance');
   amount.textContent = formatter.format(confirmed + unconfirmed);
   amount.classList.toggle('balance-pending-total', !confirmed && !!unconfirmed);
-  const pending = byId('pending');
-  pending.hidden = !unconfirmed;
-  pending.textContent = unconfirmed ? sats(unconfirmed) + ' unconfirmed' : '';
+  const pendingLabel = byId('pending');
+  pendingLabel.hidden = !unconfirmed;
+  pendingLabel.textContent = unconfirmed ? sats(unconfirmed) + ' unconfirmed' : '';
+  byId('balance-confirmed-label').textContent = firstAddress ? 'Confirmed outputs' : 'Confirmed and available';
   byId('balance-confirmed').textContent = sats(confirmed);
   byId('balance-unconfirmed').textContent = sats(unconfirmed);
   byId('balance-reserved-row').hidden = !reserved;
   byId('balance-reserved').textContent = sats(reserved);
   byId('balance-details').hidden = false;
   const outgoing = byId('balance-outgoing');
-  outgoing.hidden = snapshot.pending >= 0;
-  outgoing.textContent = snapshot.pending < 0 ? sats(-snapshot.pending) + ' net outgoing in the mempool' : '';
-  byId('guide-faucet').hidden = !!(confirmed || unconfirmed || reserved || snapshot.coins?.length);
+  outgoing.hidden = pending >= 0;
+  outgoing.textContent = pending < 0 ? sats(-pending) + ' net outgoing in the mempool' : '';
+  byId('guide-faucet').hidden = !!(confirmed || unconfirmed || reserved || hasCoins);
 }
 
 function transactionRow(tx, canInspect) {
@@ -68,7 +67,9 @@ function transactionRow(tx, canInspect) {
   return row;
 }
 
-function renderHistory(activity, canInspect) {
+function renderHistory(activity, canInspect, firstAddress = false) {
+  const empty = byId('activity-empty');
+  empty.textContent = firstAddress ? 'Syncing transactions…' : 'No transactions yet. Receive test coins to get started.';
   const key = JSON.stringify(activity);
   if (key === historySignature) {
     if (historyCanInspect !== canInspect) {
@@ -92,9 +93,7 @@ function renderHistory(activity, canInspect) {
   const pendingCount = byId('activity-pending');
   pendingCount.hidden = pending === 0;
   pendingCount.textContent = pending + ' in mempool';
-  const empty = byId('activity-empty');
   empty.hidden = activity.length > 0;
-  empty.textContent = 'No transactions yet. Receive test coins to get started.';
 }
 
 function hideToast() {
@@ -181,7 +180,7 @@ function checkPayments(snapshot) {
     });
   }
   if (receipts.length) showPayments(receipts);
-  else if (lastPayment && snapshot.activity.find(tx => tx.txid === lastPayment)?.outgoing) hideToast();
+  else if (lastPayment && !snapshot.activity.some(tx => tx.txid === lastPayment && !tx.outgoing)) hideToast();
 }
 
 byId('payment-toast-dismiss').addEventListener('click', hideToast);
@@ -194,7 +193,13 @@ function resetDashboardState() {
 
 export function resetDashboard() {
   resetDashboardState();
+  clearFirstPayment();
+}
+
+export function clearFirstPayment() {
+  hideToast();
   historySignature = undefined;
+  byId('balance-label').textContent = 'Wallet balance';
   const amount = byId('balance');
   amount.textContent = '—';
   amount.classList.remove('balance-pending-total');
@@ -208,7 +213,35 @@ export function resetDashboard() {
 }
 
 export function renderDashboard(snapshot, canInspect = !snapshot.cached) {
-  renderBalance(snapshot);
+  renderBalance({
+    confirmed: snapshot.spendable,
+    unconfirmed: snapshot.mempoolSpendable,
+    pending: snapshot.pending,
+    reserved: (snapshot.reservedConfirmed ?? 0) + (snapshot.reservedUnconfirmed ?? 0),
+    hasCoins: !!snapshot.coins?.length
+  });
   renderHistory(snapshot.activity, canInspect);
   checkPayments(snapshot);
+}
+
+export function renderFirstPayment(row) {
+  const outputs = new Map();
+  let confirmed = 0;
+  let unconfirmed = 0;
+  for (const coin of row.utxos) {
+    if (coin.value <= 0) continue;
+    if (coin.confirmed) confirmed += coin.value;
+    else unconfirmed += coin.value;
+    const tx = outputs.get(coin.txid);
+    outputs.set(coin.txid, { txid: coin.txid, confirmed: coin.confirmed, delta: coin.value + (tx?.delta ?? 0) });
+  }
+  for (const tx of row.history) {
+    const output = outputs.get(tx.txid);
+    outputs.set(tx.txid, tx.delta == null && output ? { ...tx, delta: output.delta } : tx);
+  }
+  const activity = [...outputs.values()].sort((a, b) => Number(a.confirmed) - Number(b.confirmed) || (b.time ?? 0) - (a.time ?? 0));
+  renderBalance({ confirmed, unconfirmed, pending: row.pending, firstAddress: true });
+  renderHistory(activity, false, true);
+  checkPayments({ id: row.id, freshWallet: true, activity, watched: [row] });
+  return activity;
 }

@@ -56,13 +56,13 @@
       </div>
       <div class="dashboard-grid">
         <div class="wallet-card">
-          <div class="wallet-card-top"><span>Wallet balance</span><span id="chain-status" class="wallet-status">Checking connection</span></div>
+          <div class="wallet-card-top"><span id="balance-label">Wallet balance</span><span id="chain-status" class="wallet-status">Checking connection</span></div>
           <div class="wallet-card-meta"><small id="wallet-profile" class="wallet-profile"></small><small id="sync-detail" class="wallet-sync-detail" role="status"></small></div>
           <p class="balance"><span id="balance">—</span> <small>sats</small></p>
           <details class="balance-details" id="balance-details" hidden>
             <summary><span>Balance breakdown</span><span id="pending" class="balance-pending" hidden></span></summary>
             <dl>
-              <div><dt>Confirmed and available</dt><dd id="balance-confirmed"></dd></div>
+              <div><dt id="balance-confirmed-label">Confirmed and available</dt><dd id="balance-confirmed"></dd></div>
               <div><dt>Unconfirmed outputs</dt><dd id="balance-unconfirmed"></dd></div>
               <div id="balance-reserved-row" hidden><dt>Committed to a submitted payment</dt><dd id="balance-reserved"></dd></div>
             </dl>

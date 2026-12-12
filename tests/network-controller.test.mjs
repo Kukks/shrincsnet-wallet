@@ -132,7 +132,9 @@ test("create, sync, quote, verify prevouts, publish explicitly, lock and recover
   assert.equal(snapshot.address, address(0, 1));
   assert.equal(snapshot.balance, 10_000);
   assert.equal(snapshot.activity[0].delta, 10_000);
-  assert.equal(batches[0].length, 40);
+  assert.deepEqual(batches[0], [address(0, 0)]);
+  assert.equal(batches[1].length, 39);
+  assert.ok(!batches[1].includes(address(0, 0)));
   assert.equal(snapshot.watched.length, 41);
   const { receiveDescriptor, changeDescriptor, receiveCount, changeCount } = await controller.watchDescriptors();
   assert.deepEqual([receiveCount, changeCount], [21, 20]);
@@ -266,10 +268,205 @@ test("mempool inputs are opt-in and confirmation updates only the changed watche
     assert.equal(updated.mempoolSpendable, 0);
     assert.equal(updated.activity[0].confirmed, true);
     assert.equal(chainChecks, beforeConfirmation);
-    assert.deepEqual(calls.map(batch => batch.length), [40, 1, 1]);
+    assert.deepEqual(calls.map(batch => batch.length), [1, 39, 1, 1]);
     assert.deepEqual(calls.at(-1), [address(0, 0)]);
   } finally {
     await controller.lock();
+  }
+});
+
+test("the first receive watch runs before bulk derivation and reconciles notifications through discovery", { timeout: 5000 }, async () => {
+  const values = new Map();
+  globalThis.localStorage = { getItem: key => values.get(key) ?? null, setItem: (key, value) => values.set(key, value) };
+  const firstKey = Promise.withResolvers();
+  const tailKeys = Promise.withResolvers();
+  const tailStarted = Promise.withResolvers();
+  const pin = Promise.withResolvers();
+  const subscribed = Promise.withResolvers();
+  const watched = Promise.withResolvers();
+  const paymentSeen = Promise.withResolvers();
+  const bulkChecking = Promise.withResolvers();
+  const bulk = Promise.withResolvers();
+  const derivations = [];
+  const batches = [];
+  const receipts = [];
+  const first = address(0, 0);
+  const empty = { used: false, confirmed: 0, pending: 0, utxos: [], history: [] };
+  let onChange;
+  let received = false;
+  let confirmed = false;
+  let watchStarted = false;
+  globalThis.walletTest = {
+    exists: () => false,
+    faucetUrl: () => "https://example.test/",
+    async invoke(req) {
+      if (req.op === "create") return { words, id, profile: "v2" };
+      if (req.op === "lock") return {};
+      if (req.op !== "addresses") throw new Error("Unexpected engine action " + req.op);
+      derivations.push([req.branch, req.start, req.count]);
+      if (req.branch === 0 && req.start === 0 && req.count === 1) await firstKey.promise;
+      else {
+        tailStarted.resolve();
+        await tailKeys.promise;
+      }
+      return { addresses: Array.from({ length: req.count }, (_, i) => address(req.branch, req.start + i)) };
+    },
+    networkStatus: () => pin.promise,
+    openWalletScanner: async opts => {
+      onChange = opts.onChange;
+      return {
+        live: true, height: 1850, connection: 1, refresh: async () => {},
+        async scan(targets) {
+          opts.signal.throwIfAborted();
+          batches.push(targets);
+          if (targets[0] === first) subscribed.resolve();
+          if (targets.length > 1) {
+            bulkChecking.resolve();
+            await bulk.promise;
+          }
+          return targets.map(target => target === first && received ? {
+            used: true, confirmed: confirmed ? 10_000 : 0, pending: confirmed ? 0 : 10_000,
+            utxos: [{ txid: funding, vout: 0, value: 10_000, confirmed }],
+            history: [{ txid: funding, delta: 10_000, confirmed, time: confirmed ? 160 : null }]
+          } : empty);
+        }
+      };
+    }
+  };
+  try {
+    await controller.create();
+    const qr = controller.prepareFreshReceive();
+    const scanning = controller.sync({
+      onFirstAddress(target, { live }) {
+        assert.equal(target, first);
+        assert.equal(live, true);
+        watchStarted = true;
+        watched.resolve();
+      },
+      onFirstPayment(row) {
+        assert.equal(row.id, id);
+        assert.equal(row.address, first);
+        receipts.push(row);
+        paymentSeen.resolve();
+      }
+    });
+    const outcome = scanning.then(snapshot => ({ snapshot }), error => ({ error }));
+    await new Promise(setImmediate);
+    assert.equal(typeof onChange, "function");
+    assert.deepEqual(derivations, [[0, 0, 1]]);
+    firstKey.resolve();
+    assert.equal(await qr, first);
+    await Promise.all([tailStarted.promise, subscribed.promise]);
+    assert.deepEqual(batches, [[first]]);
+    assert.equal(receipts.length, 0);
+    assert.equal(watchStarted, false);
+
+    pin.resolve({ height: 1850 });
+    await watched.promise;
+    received = true;
+    onChange([first]);
+    await paymentSeen.promise;
+    assert.equal(receipts[0].pending, 10_000);
+    await assert.rejects(controller.quote(payment), /syncing/);
+    await assert.rejects(controller.nextAddress(), /syncing/);
+
+    tailKeys.resolve();
+    await bulkChecking.promise;
+    onChange([first]);
+    confirmed = true;
+    bulk.resolve();
+    const { snapshot, error } = await outcome;
+    assert.ifError(error);
+    assert.deepEqual(receipts.map(row => [row.confirmed, row.pending]), [[0, 10_000], [10_000, 0]]);
+    assert.equal(snapshot.balance, 10_000);
+    assert.equal(snapshot.coins.length, 1);
+    assert.equal(snapshot.activity[0].delta, 10_000);
+    assert.equal(snapshot.address, address(0, 1));
+    assert.deepEqual(batches.filter(batch => batch[0] !== first).map(batch => batch.length), [39, 1]);
+    assert.deepEqual(batches.find(batch => batch.length === 39).filter(target => target === first), []);
+    assert.equal(snapshot.watched.filter(row => row.branch === 0).length, 21);
+    assert.equal(derivations.filter(([branch, start]) => branch === 0 && start === 0).length, 1);
+  } finally {
+    await controller.lock();
+    firstKey.resolve();
+    tailKeys.resolve();
+    bulk.resolve();
+    pin.resolve({ height: 1850 });
+  }
+});
+
+test("fallback polls the first address while the rest derives and drops late data after lock", { timeout: 5000 }, async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const values = new Map();
+  globalThis.localStorage = { getItem: key => values.get(key) ?? null, setItem: (key, value) => values.set(key, value) };
+  const tailKeys = Promise.withResolvers();
+  const watched = Promise.withResolvers();
+  const earlyPayment = Promise.withResolvers();
+  const lateStarted = Promise.withResolvers();
+  const late = Promise.withResolvers();
+  const first = address(0, 0);
+  const empty = { used: false, confirmed: 0, pending: 0, utxos: [], history: [] };
+  const paid = {
+    ...empty, used: true, pending: 1_000,
+    utxos: [{ txid: funding, vout: 0, value: 1_000, confirmed: false }]
+  };
+  let polls = 0;
+  const payments = [];
+  globalThis.walletTest = {
+    exists: () => false,
+    async invoke(req) {
+      if (req.op === "create") return { words, id, profile: "v2" };
+      if (req.op === "lock") return {};
+      assert.equal(req.op, "addresses");
+      if (req.branch !== 0 || req.start !== 0 || req.count !== 1) await tailKeys.promise;
+      return { addresses: Array.from({ length: req.count }, (_, i) => address(req.branch, req.start + i)) };
+    },
+    networkStatus: async () => ({ height: 1850 }),
+    openWalletScanner: async () => ({
+      live: false, refresh: async () => {},
+      async scan(targets) {
+        assert.deepEqual(targets, [first]);
+        if (++polls === 1) return [empty];
+        if (polls === 2) return [paid];
+        lateStarted.resolve();
+        await late.promise;
+        return [empty];
+      }
+    })
+  };
+  try {
+    await controller.create();
+    const scanning = controller.sync({
+      onFirstAddress: (target, { live }) => {
+        assert.equal(target, first);
+        assert.equal(live, false);
+        watched.resolve();
+      },
+      onFirstPayment: row => {
+        payments.push(row);
+        earlyPayment.resolve(row);
+      }
+    });
+    const cancelled = assert.rejects(scanning, { name: "AbortError" });
+    await watched.promise;
+    await new Promise(setImmediate);
+    t.mock.timers.tick(4_000);
+    const row = await earlyPayment.promise;
+    assert.equal(row.pending, 1_000);
+    assert.equal(row.height, 1850);
+    assert.equal(row.live, false);
+    await new Promise(setImmediate);
+    t.mock.timers.tick(4_000);
+    await lateStarted.promise;
+    await controller.lock();
+    await cancelled;
+    late.resolve();
+    await new Promise(setImmediate);
+    assert.equal(payments.length, 1);
+  } finally {
+    await controller.lock();
+    late.resolve();
+    tailKeys.resolve();
   }
 });
 
@@ -364,6 +561,7 @@ test("saved previews survive failed background scans and stay scoped to the unlo
   const derive = (profile, branch, index) => "tb1z" + "q".repeat(54) +
     alphabet[profile === "v2" ? 0 : 1] + alphabet[branch] + alphabet[index >> 5] + alphabet[index & 31];
   const cacheKey = (record, profile) => "shrincsnet-wallet/snapshot-cache/v1/" + record + "/" + profile;
+  const firstAddressCache = "shrincsnet-wallet/address-cache/v2/old-cache-vault/0/0";
   const empty = { used: false, confirmed: 0, pending: 0, history: [], utxos: [] };
   let record;
   let active;
@@ -372,6 +570,7 @@ test("saved previews survive failed background scans and stay scoped to the unlo
   let mismatched = false;
   let chainChecks = 0;
   const batches = [];
+  const requests = [];
   globalThis.walletTest = {
     exists: () => !!record,
     identity: () => record.id,
@@ -389,8 +588,12 @@ test("saved previews survive failed background scans and stay scoped to the unlo
           active = req.profile;
           return { id: mismatched ? "55".repeat(16) : active === "v2" ? id : originalId, profile: active };
         case "lock": active = undefined; return {};
-        case "addresses": return { addresses: Array.from({ length: req.count }, (_, i) =>
-          derive(active, req.branch, req.start + i)) };
+        case "addresses":
+          requests.push(req);
+          return {
+            addresses: Array.from({ length: req.count }, (_, i) => derive(active, req.branch, req.start + i)),
+            cache: active === "v2" ? Buffer.alloc(req.count * 48 + 32, 0x11).toString("base64") : undefined
+          };
         default: throw new Error("Unexpected engine action " + req.op);
       }
     },
@@ -427,6 +630,16 @@ test("saved previews survive failed background scans and stay scoped to the unlo
     assert.equal(settled.balance, 10_000);
     assert.equal(settled.address, derive("v2", 0, 1));
     await persisted(cacheKey("old-cache-vault", "v2"));
+    await persisted(firstAddressCache);
+    await controller.lock();
+    await controller.unlock("initial password");
+    const warmStart = requests.length;
+    await controller.sync();
+    const warm = requests.slice(warmStart).filter(req => req.branch === 0 && req.start === 0);
+    assert.equal(warm.length, 1);
+    assert.equal(warm[0].count, 4);
+    assert.ok(warm[0].cache);
+
     await controller.save("updated password");
     assert.equal(values.has(cacheKey("old-cache-vault", "v2")), false);
     await persisted(cacheKey("new-cache-vault", "v2"));
@@ -464,7 +677,7 @@ test("saved previews survive failed background scans and stay scoped to the unlo
     const background = controller.sync({ fast: true });
     const failed = assert.rejects(background, /temporarily unavailable/);
     await scanning.promise;
-    assert.equal(batches.at(-1).length, 40);
+    assert.deepEqual(batches.at(-1), [derive("v2", 0, 2)]);
     await assert.rejects(controller.quote(payment), /syncing/);
     await assert.rejects(controller.nextAddress(), /syncing/);
     stalled.reject(new Error("temporarily unavailable"));

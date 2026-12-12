@@ -33,19 +33,27 @@ let broadcast = 0;
 const budget = 120_000;
 const tip = 'f'.repeat(64);
 const coldDiscoveryTimeout = 240_000;
+const genesis = '0100000000000000000000000000000000000000000000000000000000000000000000003ba3edfd7a7b12b27ac72c3e67768f617fc81bc3888a51323a9fb8aa4b1e5e4a008f4d5fae77031e8ad22203';
+const activation = '0000002083fd5fc455f8beda229b9aae1b9ef88c7630f82d0c3b996aa6ce84de8601000058315e0dec52fb339ad2bcba83066002d9a6baefe14f9be642885dc5d9fd05f83a8a1c6bae77031ed2113800';
 const faucetUrl = address => 'https://faucet.shrincsnet.com/?address=' + address;
 const legacyVector = JSON.parse(await readFile(new URL('./Signer/recovery-v1.json', import.meta.url), 'utf8'));
 const originalAddress = legacyVector.outputs[0].address;
 
-function fundingOutput(address, value = budget) {
+function addressScript(address) {
   const alphabet = 'qpzry9x8gf2tvdw0s3jn54khce6mua7l';
   const bits = [...address.slice(4, -6)].map(c => alphabet.indexOf(c).toString(2).padStart(5, '0')).join('');
   const program = bits.slice(0, 256).match(/.{8}/g).map(b => parseInt(b, 2).toString(16).padStart(2, '0')).join('');
-  const script = '5220' + program;
+  return '5220' + program;
+}
+
+const sha = bytes => createHash('sha256').update(bytes).digest();
+const scriptHash = address => sha(Buffer.from(addressScript(address), 'hex')).reverse().toString('hex');
+
+function fundingOutput(address, value = budget) {
+  const script = addressScript(address);
   const amount = Buffer.alloc(8);
   amount.writeBigUInt64LE(BigInt(value));
   const raw = '0200000001' + '1'.repeat(64) + '0100000000ffffffff01' + amount.toString('hex') + '22' + script + '00000000';
-  const sha = bytes => createHash('sha256').update(bytes).digest();
   const txid = sha(sha(Buffer.from(raw, 'hex'))).reverse().toString('hex');
   return {address, script, raw, txid, value};
 }
@@ -146,6 +154,204 @@ function waitForLiveBalance(page, amount) {
     balance.waitFor({timeout}),
     page.getByText('Auto-refresh · Block 2,000', {exact: true}).waitFor({timeout})
   ]);
+}
+
+async function observeDerivations(page) {
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, 'hardwareConcurrency', {value: 6});
+    Object.defineProperty(navigator, 'deviceMemory', {value: 8});
+    // Forced helpers and deliberately held messages need time on single-core CI runners.
+    const schedule = window.setTimeout.bind(window);
+    window.setTimeout = (callback, delay, ...args) => schedule(callback,
+      new Error().stack?.includes('/derivation-pool.js:') ? Math.max(delay, 60_000) : delay, ...args);
+    const addresses = {};
+    const jobs = [];
+    const held = [];
+    let hold = true;
+    let workerId = 0;
+    window.derivations = {
+      addresses, jobs,
+      release() {
+        hold = false;
+        for (const [worker, data] of held.splice(0)) worker.dispatchEvent(new MessageEvent('message', {data}));
+      }
+    };
+    window.Worker = class extends Worker {
+      constructor(url, options) {
+        super(url, options);
+        const id = ++workerId;
+        const pooled = options?.name === 'canopy-derivation';
+        const pending = new Map();
+        const post = this.postMessage.bind(this);
+        this.postMessage = (message, ...args) => {
+          if (message.request.op === 'addresses') {
+            const {branch, start, count} = message.request;
+            pending.set(message.id, {id, branch, start, count});
+          }
+          post(message, ...args);
+        };
+        this.addEventListener('message', event => {
+          const task = pending.get(event.data.id);
+          if (!task || !event.isTrusted) return;
+          pending.delete(event.data.id);
+          const result = event.data.result;
+          if (!pooled) {
+            result?.addresses?.forEach((address, offset) => {
+              addresses[task.branch + '/' + (task.start + offset)] = address;
+            });
+          } else {
+            jobs.push({...task, ok: result?.ok === true && !!result.cache});
+            if (hold) {
+              event.stopImmediatePropagation();
+              held.push([this, event.data]);
+            }
+          }
+        });
+      }
+    };
+  });
+}
+
+async function checkInitialSync() {
+  const page = await browser.newPage({viewport: {width: 390, height: 844}, isMobile: true, deviceScaleFactor: 1});
+  page.setDefaultTimeout(90_000);
+  page.on('pageerror', error => errors.push(error.message));
+  try {
+    await observeDerivations(page);
+    const subscribed = new Set();
+    const received = new Map();
+    const status = tx => sha(`${tx.txid}:2000:`).toString('hex');
+    const putPayment = (address, value, age = 0) => {
+      const tx = {...fundingOutput(address, value), time: Math.floor(Date.now() / 1000) - age};
+      received.set(scriptHash(address), tx);
+      return tx;
+    };
+
+    let socket;
+    await page.routeWebSocket('**/*', ws => {
+      assert.equal(ws.url(), 'wss://shrincsnet.com/electrum-websocket');
+      socket = ws;
+      ws.onMessage(async message => {
+        const calls = JSON.parse(message);
+        if (calls.some(call => call.method === 'blockchain.scripthash.subscribe')) {
+          const later = await page.evaluate(() => derivations.addresses['0/10']);
+          if (later && !received.has(scriptHash(later))) putPayment(later, 20_000, 600);
+        }
+        ws.send(JSON.stringify(calls.map(({id, method, params}) => {
+          const [subject] = params;
+          const tx = received.get(subject);
+          let result;
+          if (method === 'blockchain.block.header') result = subject === 0 ? genesis : activation;
+          else if (method === 'blockchain.headers.subscribe') result = {height: 2000, hex: activation};
+          else if (method === 'server.ping') result = null;
+          else if (method === 'blockchain.scripthash.subscribe') {
+            subscribed.add(subject);
+            result = tx ? status(tx) : null;
+          } else {
+            assert.ok(tx, 'Received a funded-address request for an unknown script hash');
+            if (method === 'blockchain.scripthash.get_balance') result = {confirmed: tx.value, unconfirmed: 0};
+            else if (method === 'blockchain.scripthash.listunspent')
+              result = [{tx_hash: tx.txid, tx_pos: 0, height: 2000, value: tx.value}];
+            else if (method === 'blockchain.scripthash.get_history') result = [{tx_hash: tx.txid, height: 2000}];
+            else assert.fail('Unexpected Electrum command ' + method);
+          }
+          return {jsonrpc: '2.0', id, result};
+        })));
+      });
+    });
+    await page.route('**/*', route => route.request().url().startsWith(url) ? route.continue() : route.abort());
+    await page.route('https://mempool.shrincsnet.com/api/**', route => {
+      const {pathname} = new URL(route.request().url());
+      assert.equal(route.request().method(), 'GET');
+      const headers = {'access-control-allow-origin': '*'};
+      const json = body => route.fulfill({json: body, headers});
+      const plain = body => route.fulfill({body, headers});
+      if (pathname === '/api/block-height/0') return plain(sha(sha(Buffer.from(genesis, 'hex'))).reverse().toString('hex'));
+      if (pathname === '/api/block-height/1850') return plain(sha(sha(Buffer.from(activation, 'hex'))).reverse().toString('hex'));
+      if (pathname === '/api/blocks/tip/hash') return plain(tip);
+      if (pathname === '/api/block/' + tip) return json({id: tip, height: 2000});
+      if (pathname === '/api/v1/p2mr/tripwire') return json({supported: true, active: true, tripped: false});
+      if (pathname === '/api/v1/fees/recommended') return json({fastestFee: 3, halfHourFee: 2, hourFee: 1, minimumFee: 1});
+      const tx = [...received.values()].find(tx => pathname === '/api/address/' + tx.address + '/txs');
+      assert.ok(tx, 'Unexpected HTTP path ' + pathname);
+      return json([{txid: tx.txid, vin: [], vout: [{scriptpubkey: tx.script, value: tx.value}],
+        status: {confirmed: true, block_time: tx.time}}]);
+    });
+
+    await page.goto(url);
+    await page.getByRole('button', {name: 'Create test wallet'}).click();
+    await page.getByRole('button', {name: 'Receive', exact: true}).click();
+    const receive = page.getByRole('dialog', {name: 'Receive test coins'});
+    await receive.getByText('Watching this address for incoming test coins.', {exact: true}).waitFor();
+    const first = await receive.locator('.address').textContent();
+    const subject = scriptHash(first);
+    assert.deepEqual([...subscribed], [subject]);
+    assert.equal(await receive.getByRole('button', {name: 'New address'}).isDisabled(), true);
+
+    await page.waitForFunction(() => derivations.jobs.length >= 2);
+    const jobs = await page.evaluate(() => derivations.jobs);
+    assert.ok(new Set(jobs.map(job => job.id)).size >= 2, 'At least two workers must complete real derivations');
+    assert.equal(new Set(jobs.map(job => `${job.branch}/${job.start}`)).size, jobs.length);
+    assert.ok(jobs.every(job => job.ok && (job.branch !== 0 || job.start !== 0)));
+    assert.deepEqual([...subscribed], [subject]);
+
+    const tx = putPayment(first, 120_000);
+    socket.send(JSON.stringify({jsonrpc: '2.0', method: 'blockchain.scripthash.subscribe', params: [subject, status(tx)]}));
+    const toast = page.locator('#payment-toast');
+    await receive.getByText('Received 120,000 sats', {exact: true}).waitFor();
+    assert.match(await receive.locator('.receive-payment').textContent(), /· Confirmed\./);
+    await receive.locator('#payment-toast').getByText('+120,000 sats', {exact: true}).waitFor();
+    if (process.env.CANOPY_SHOTS) {
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 390);
+      await page.screenshot({path: join(process.env.CANOPY_SHOTS, 'canopy-mobile-first-payment.png'), animations: 'disabled'});
+    }
+    await toast.getByRole('button', {name: 'Dismiss payment notification'}).click();
+    const closeDialog = page.getByRole('button', {name: 'Close dialog'});
+    await closeDialog.click();
+    const activity = page.locator('#activity-list');
+    const firstActivity = activity.getByRole('button', {name: /Received, \+120,000 sats, Confirmed/});
+    await firstActivity.waitFor();
+    assert.equal(await firstActivity.isDisabled(), true);
+    assert.equal(await page.locator('#balance').textContent(), '120,000');
+    await page.getByRole('button', {name: 'Send test coins'}).click();
+    const send = page.getByRole('dialog', {name: 'Send test coins'});
+    await send.getByLabel('Recipient address').fill(originalAddress);
+    const amount = send.getByLabel('Amount in sats');
+    await amount.fill('10000');
+    const review = send.getByRole('button', {name: 'Review transaction'});
+    assert.equal(await review.isDisabled(), true);
+    await amount.press('Enter');
+    assert.equal(await page.getByRole('heading', {name: 'Review transaction'}).isVisible(), false);
+    assert.deepEqual([...subscribed], [subject]);
+
+    await page.evaluate(() => derivations.release());
+    await page.getByText('Live · Block 2,000', {exact: true}).waitFor({timeout: coldDiscoveryTimeout});
+    await review.and(page.locator(':enabled')).waitFor();
+    assert.equal(await amount.inputValue(), '10000');
+    assert.equal(await toast.isVisible(), false);
+    await closeDialog.click();
+    assert.equal(await page.locator('#balance').textContent(), '140,000');
+    assert.equal(await activity.getByRole('button', {name: /Received,/}).count(), 2);
+    assert.equal(await firstActivity.isEnabled(), true);
+    await activity.getByRole('button', {name: /Received, \+20,000 sats, Confirmed/}).waitFor();
+    assert.equal(await page.locator('#coin-control').getByText('2 unspent', {exact: true}).isVisible(), true);
+    const rows = page.locator('#canopy-addresses .canopy-address-row');
+    assert.equal(await rows.count(), 51);
+    const watched = await rows.evaluateAll(buttons => buttons.map(button => button.dataset.address));
+    assert.deepEqual(subscribed, new Set(watched.map(scriptHash)));
+    await rows.and(page.getByRole('button', {name: /^Receive \/ 30 tb1z/})).waitFor();
+    await rows.and(page.getByRole('button', {name: /^Change \/ 19 tb1z/})).waitFor();
+    const current = rows.and(page.getByRole('button', {name: /^Receive \/ 11 tb1z/}));
+    assert.equal(await current.getByText('Current', {exact: true}).isVisible(), true);
+    assert.deepEqual(await page.evaluate(() => Object.entries(localStorage)
+      .filter(([name]) => name.startsWith('shrincsnet-wallet/cursors/v1/')).map(([, value]) => JSON.parse(value))), [[11, 0]]);
+    await page.getByRole('button', {name: 'Receive', exact: true}).click();
+    assert.equal(await receive.locator('.address').textContent(), await current.getAttribute('data-address'));
+    assert.equal(await toast.isVisible(), false);
+  } finally {
+    await page.close();
+  }
+  console.log('Initial sync verified in Chromium. Real parallel derivations, early Electrum payment, and complete discovery.');
 }
 
 async function checkCachedSync(page, explorer) {
@@ -258,6 +464,7 @@ async function checkCachedSync(page, explorer) {
 }
 
 try {
+  await checkInitialSync();
   const page = await browser.newPage({viewport: {width: 1440, height: 960} });
   page.on('pageerror', error => errors.push(error.message));
   page.setDefaultTimeout(90_000);
@@ -313,6 +520,7 @@ try {
   await toast.getByText('Payment confirmed', {exact: true}).waitFor();
   await toast.getByText('+120,000 sats', {exact: true}).waitFor();
   await toast.getByRole('button', {name: 'Dismiss payment notification'}).click();
+  await waitForLiveBalance(page, '120,000');
   await page.getByRole('button', {name: 'Settings'}).click();
   await page.getByRole('button', {name: 'Show recovery phrase'}).click();
   await page.getByText('Reveal 12 recovery words', {exact: true}).click();
