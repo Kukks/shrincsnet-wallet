@@ -14,7 +14,7 @@ pwsh -File scripts/build.ps1
 python -m http.server 8150 --bind 127.0.0.1 --directory dist
 ```
 
-Open [the local wallet](http://127.0.0.1:8150/). The build fetches a pinned [NBitcoin fork revision](https://github.com/Kukks/NBitcoin/tree/6c5e3a6a24d99ec3953e73102ad9892f097cba71) based on [NBitcoin PR #1398](https://github.com/MetacoSA/NBitcoin/pull/1398). GitHub Actions publishes the same `dist/` layout to GitHub Pages.
+Open [the local wallet](http://127.0.0.1:8150/). The build fetches a pinned [NBitcoin fork revision](https://github.com/Kukks/NBitcoin/tree/6c5e3a6a24d99ec3953e73102ad9892f097cba71) based on [NBitcoin PR #1399](https://github.com/MetacoSA/NBitcoin/pull/1399). GitHub Actions publishes the same `dist/` layout to GitHub Pages.
 
 The JavaScript tests use Node.js 24.
 
