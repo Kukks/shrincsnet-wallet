@@ -1,0 +1,144 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { registerHooks } from "node:module";
+
+registerHooks({
+  resolve(specifier, context, next) {
+    if (context.parentURL?.endsWith("/web/controller.js") && ["./engine.js", "./network.js", "./vault.js"].includes(specifier)) {
+      const fixture = {
+        "./engine.js": ["invoke"],
+        "./network.js": ["explorerTx", "faucetUrl", "networkStatus", "scanAddress", "getRawTx", "broadcast"],
+        "./vault.js": ["exists", "save", "load", "remove"]
+      }[specifier];
+      return {
+        url: "data:text/javascript," + encodeURIComponent(fixture.map(name =>
+          "export const " + name + " = (...args) => globalThis.walletTest." + name + "(...args);").join("\n")),
+        shortCircuit: true
+      };
+    }
+    return next(specifier, context);
+  }
+});
+
+const controller = await import("../web/controller.js");
+
+const id = "11".repeat(16);
+const txid = "22".repeat(32);
+const funding = "33".repeat(32);
+const hex = "00".repeat(32);
+const words = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+const address = (branch, index) => "tb1z-" + branch + "-" + index;
+const payment = { address: "tb1z-recipient", amount: 1_000, rate: 1, mode: "schnorr" };
+
+test("create, sync, quote, verify prevouts, publish explicitly, lock and recover", async () => {
+  const values = new Map();
+  globalThis.localStorage = { getItem: key => values.get(key) ?? null, setItem: (key, value) => values.set(key, value) };
+  let saved = false;
+  let submits = 0;
+  let fundingRequests = 0;
+  let signing = 0;
+  let gate;
+  const quote = { amount: 1_000, fee: 100, change: 8_900, total: 10_000, vsize: 100, inputs: 2,
+    selected: [{ txid: funding, vout: 1 }, { txid: funding, vout: 0 }] };
+  globalThis.walletTest = {
+    exists: () => saved,
+    save: async (actual, password) => {
+      assert.equal(actual, words);
+      assert.equal(password, "public example");
+      saved = true;
+    },
+    load: async () => words,
+    remove: () => { saved = false; },
+    async invoke(req) {
+      switch (req.op) {
+        case "create": return { words, id };
+        case "restore": assert.equal(req.words, words); return { id };
+        case "lock": return {};
+        case "addresses": return { addresses: Array.from({ length: req.count }, (_, i) => address(req.branch, req.start + i)) };
+        case "quote":
+          assert.equal(req.coins.length, 2);
+          assert.equal(req.coins[0].raw, undefined);
+          return quote;
+        case "sign":
+          assert.equal(req.coins[0].raw, undefined);
+          assert.equal(req.coins[1].raw, hex);
+          signing++;
+          return { ...quote, txid, hex };
+        default: throw new Error("Unexpected engine action " + req.op);
+      }
+    },
+    networkStatus: async () => {
+      if (gate) await gate;
+      return { height: 1850 };
+    },
+    scanAddress: async target => target === address(0, 0)
+      ? { used: true, confirmed: 10_000, pending: 0,
+        utxos: [{ txid: funding, vout: 0, value: 3_000, confirmed: true }, { txid: funding, vout: 1, value: 7_000, confirmed: true }],
+        history: [{ txid: funding, delta: 10_000, time: 160, confirmed: true }] }
+      : { used: false, confirmed: 0, pending: 0, utxos: [], history: [] },
+    getRawTx: async actual => {
+      assert.equal(actual, funding);
+      fundingRequests++;
+      return hex;
+    },
+    broadcast: async (raw, expected, beforePost) => {
+      beforePost();
+      assert.equal(raw, hex);
+      assert.equal(expected, txid);
+      submits++;
+      return txid;
+    }
+  };
+
+  assert.deepEqual(await controller.init(), { saved: false });
+  assert.deepEqual(await controller.create(), { words, id });
+  assert.equal(await controller.receiveAddress(), address(0, 0));
+  assert.equal(await controller.backup(), words);
+  await controller.save("public example");
+  await assert.rejects(controller.quote(payment), /syncing/);
+  const snapshot = await controller.sync();
+  assert.equal(snapshot.address, address(0, 1));
+  assert.equal(snapshot.balance, 10_000);
+  assert.equal(snapshot.activity[0].delta, 10_000);
+  assert.equal(await controller.nextAddress(), address(0, 2));
+  assert.deepEqual(await controller.quote(payment), quote);
+  assert.equal(fundingRequests, 0);
+  assert.deepEqual(await controller.sign(), { hex, txid });
+  assert.equal(fundingRequests, 1);
+  assert.equal(signing, 1);
+  assert.equal(submits, 0);
+  assert.equal(await controller.publish(), txid);
+  assert.equal(submits, 1);
+  await assert.rejects(controller.quote(payment), /confirmed unspent output/);
+  await controller.lock();
+  await assert.rejects(controller.backup(), /Unlock/);
+  await controller.unlock("public example");
+  assert.equal((await controller.sync()).address, address(0, 2));
+
+  await controller.quote(payment);
+  await controller.sign();
+  let resolve;
+  gate = new Promise(done => { resolve = done; });
+  const result = controller.publish();
+  const rejected = assert.rejects(result, /session changed/);
+  const locking = controller.lock();
+  resolve();
+  await locking;
+  await rejected;
+  assert.equal(submits, 1);
+  await controller.unlock("public example");
+  values.set("shrincsnet-wallet/cursors/v1/" + id, "[479,479]");
+  const usualScan = globalThis.walletTest.scanAddress;
+  let branch0Scans = 0;
+  globalThis.walletTest.scanAddress = async target => {
+    if (target.startsWith("tb1z-0-")) branch0Scans++;
+    const row = await usualScan(target);
+    return { ...row, used: row.used || target.endsWith("-479") };
+  };
+  assert.equal((await controller.sync()).address, null);
+  assert.equal(branch0Scans, 500);
+  await assert.rejects(controller.nextAddress(), /address limit/);
+  await assert.rejects(controller.quote(payment), /change address/);
+  await controller.reset();
+  assert.equal((await controller.init()).saved, false);
+});

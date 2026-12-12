@@ -1,0 +1,192 @@
+import { createHash } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { extname, join, relative, resolve } from 'node:path';
+import assert from 'node:assert/strict';
+import { pathToFileURL } from 'node:url';
+
+const modulePath = process.env.WALLET_PLAYWRIGHT_MODULE;
+const { chromium } = await import(modulePath ? pathToFileURL(resolve(modulePath)).href : 'playwright');
+const root = resolve(process.argv[2] ?? 'dist');
+const prefix = '/shrincsnet-wallet/';
+const types = {'.wasm': 'application/wasm', '.js': 'application/javascript', '.mjs': 'application/javascript', '.json': 'application/json', '.css': 'text/css', '.svg': 'image/svg+xml', '.html': 'text/html'};
+const server = createServer(async (req, res) => {
+  const { pathname } = new URL(req.url, 'http://localhost');
+  const file = resolve(root, pathname === prefix ? 'index.html' : pathname.slice(prefix.length));
+  if (!pathname.startsWith(prefix) || relative(root, file).startsWith('..')) {
+    res.writeHead(404).end();
+    return;
+  }
+  try {
+    const data = await readFile(file);
+    res.writeHead(200, {'content-type': types[extname(file)] ?? 'application/octet-stream'}).end(data);
+  } catch {
+    res.writeHead(404).end();
+  }
+});
+await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+const url = 'http://127.0.0.1:' + server.address().port + prefix;
+const browser = await chromium.launch({executablePath: process.env.CANOPY_CHROMIUM});
+const errors = [];
+let funding;
+let broadcast = 0;
+const budget = 120_000;
+const tip = 'f'.repeat(64);
+
+function fundingOutput(address) {
+  const alphabet = 'qpzry9x8gf2tvdw0s3jn54khce6mua7l';
+  const bits = [...address.slice(4, -6)].map(c => alphabet.indexOf(c).toString(2).padStart(5, '0')).join('');
+  const program = bits.slice(0, 256).match(/.{8}/g).map(b => parseInt(b, 2).toString(16).padStart(2, '0')).join('');
+  const script = '5220' + program;
+  const amount = Buffer.alloc(8);
+  amount.writeBigUInt64LE(120_000n);
+  const raw = '0200000001' + '1'.repeat(64) + '0100000000ffffffff01' + amount.toString('hex') + '22' + script + '00000000';
+  const sha = bytes => createHash('sha256').update(bytes).digest();
+  const txid = sha(sha(Buffer.from(raw, 'hex'))).reverse().toString('hex');
+  return {address, script, raw, txid};
+}
+
+async function mockExplorer(page) {
+  await page.route('https://mempool.shrincsnet.com/api/**', async route => {
+    const { pathname } = new URL(route.request().url());
+    const addressMatch = pathname.match(/^\/api\/address\/([^/]+)(.*)$/);
+    const headers = {'access-control-allow-origin': '*'};
+    const json = async value => route.fulfill({ json: value, headers });
+    const text = async body => route.fulfill({body, contentType: 'text/plain', headers});
+    if (pathname === '/api/block-height/0') return text('00000008819873e925422c1ff0f99f7cc9bbb232af63a077a480a3633bee1ef6');
+    if (pathname === '/api/block-height/1850') return text('0000017290092a4e4828d1831cbe749c56fb938e8c1fb87e784825f31a91bf3f');
+    if (pathname === '/api/blocks/tip/hash') return text(tip);
+    if (pathname === '/api/block/' + tip) return json({ id: tip, height: 2000 });
+    if (pathname === '/api/v1/p2mr/tripwire') return json({supported: true, active: true, tripped: false});
+    if (pathname === '/api/v1/fees/recommended') return json({fastestFee: 3, halfHourFee: 2, hourFee: 1, minimumFee: 1});
+    if (addressMatch) {
+      const [, address, tail] = addressMatch;
+      funding ??= fundingOutput(address);
+      const hasFunds = address === funding.address && !broadcast;
+      const stats = value => ({ funded_txo_sum: value, spent_txo_sum: 0, tx_count: Number(value > 0) });
+      const status = { confirmed: true, block_time: 1_800_000_000 };
+      if (tail === '') return json({address, chain_stats: stats(hasFunds ? budget : 0), mempool_stats: stats(0)});
+      if (tail === '/utxo') return json(hasFunds ? [{txid: funding.txid, vout: 0, value: budget, status}] : []);
+      if (tail === '/txs') return json(hasFunds ? [{txid: funding.txid, vin: [], vout: [{scriptpubkey: funding.script, value: budget}], status}] : []);
+    }
+    if (pathname === '/api/tx/' + funding?.txid + '/hex') return text(funding.raw);
+    if (pathname === '/api/tx' && route.request().method() === 'POST') {
+      const raw = route.request().postData();
+      assert.match(raw, /^(?:[0-9a-f]{2})+$/);
+      assert.ok(raw.length > 10_000, 'Broadcast must contain the SHRINCS witness');
+      ++broadcast;
+      return text(await page.locator('[aria-label="Signed transaction ID"]').textContent());
+    }
+    errors.push('Unexpected request ' + pathname);
+    return route.fulfill({status: 404, headers});
+  });
+}
+
+try {
+  const page = await browser.newPage({viewport: {width: 1440, height: 960} });
+  page.on('pageerror', error => errors.push(error.message));
+  page.setDefaultTimeout(90_000);
+  await mockExplorer(page);
+  await page.goto(url);
+  const create = page.getByRole('button', {name: 'Create test wallet'});
+  await create.waitFor();
+  if (process.env.CANOPY_SHOTS) {
+    await page.screenshot({path: join(process.env.CANOPY_SHOTS, 'canopy-desktop.png'), fullPage: true});
+    const mobile = await browser.newPage({viewport: {width: 360, height: 780}, isMobile: true, deviceScaleFactor: 1});
+    await mobile.goto(url);
+    await mobile.getByRole('button', {name: 'Restore a test wallet'}).waitFor();
+    assert.equal(await mobile.evaluate(() => document.documentElement.scrollWidth), 360);
+    await mobile.screenshot({path: join(process.env.CANOPY_SHOTS, 'canopy-mobile.png'), fullPage: true});
+    await mobile.close();
+  }
+  await create.click();
+  const reveal = page.getByText('Reveal 12 recovery words', {exact: true});
+  await reveal.click();
+  await page.locator('.words li').first().waitFor();
+  const words = await page.locator('.words li').allTextContents();
+  assert.equal(words.length, 12);
+  await page.getByText('Hide recovery words', {exact: true}).click();
+  await page.locator('.words li').first().waitFor({state: 'detached'});
+  const challenge = page.getByLabel(/Confirm recovery word/);
+  const prompt = await challenge.locator('..').textContent();
+  await challenge.fill(words[Number(prompt.match(/\d+/)[0]) - 1]);
+  await page.getByRole('button', {name: 'Confirm backup'}).click();
+
+  const password = 'Canopy integration test only';
+  await page.getByLabel(/Wallet password/).fill(password);
+  await page.getByLabel('Confirm password').fill(password);
+  await page.getByRole('button', {name: 'Save encrypted wallet'}).click();
+  await page.getByRole('heading', {name: 'Wallet overview'}).waitFor();
+  const stored = await page.evaluate(() => JSON.stringify(localStorage));
+  assert.ok(!stored.includes(words.join(' ')));
+  assert.ok(!stored.includes(password));
+  await page.getByText('120,000', {exact: true}).waitFor();
+  await page.reload();
+  await page.getByRole('button', {name: 'Unlock wallet'}).click();
+  await page.getByLabel('Wallet password').fill(password);
+  await page.getByRole('button', {name: 'Unlock', exact: true}).click();
+  await page.getByText('120,000', {exact: true}).waitFor();
+  await page.getByRole('heading', {name: 'Two ways to spend'}).waitFor();
+  await page.getByRole('button', {name: 'Receive', exact: true}).click();
+  await page.getByRole('img', {name: /QR code/}).locator('svg').waitFor();
+  if (process.env.CANOPY_SHOTS) {
+    await page.screenshot({path: join(process.env.CANOPY_SHOTS, 'canopy-receive-test.png'), fullPage: true});
+    await page.setViewportSize({width: 360, height: 780});
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 360);
+    await page.screenshot({path: join(process.env.CANOPY_SHOTS, 'canopy-mobile-receive-test.png'), fullPage: true});
+    await page.setViewportSize({width: 1440, height: 960});
+  }
+  const callerAddress = await page.locator('#wallet-dialog .address').textContent();
+  assert.match(callerAddress, /^tb1z/);
+  assert.notEqual(callerAddress, funding.address);
+  assert.ok((await page.getByRole('link', {name: /Open testnet faucet/}).getAttribute('href')).endsWith(callerAddress));
+  await page.getByRole('button', {name: 'New address'}).click();
+  await page.waitForFunction(old => document.querySelector('#wallet-dialog .address')?.textContent !== old, callerAddress);
+  const destination = await page.locator('#wallet-dialog .address').textContent();
+  await page.getByRole('button', {name: 'Close dialog'}).click();
+  if (process.env.CANOPY_SHOTS) {
+    await page.screenshot({path: join(process.env.CANOPY_SHOTS, 'canopy-wallet-test.png'), fullPage: true});
+    await page.setViewportSize({width: 360, height: 780});
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 360);
+    await page.screenshot({path: join(process.env.CANOPY_SHOTS, 'canopy-mobile-wallet-test.png'), fullPage: true});
+    await page.setViewportSize({width: 1440, height: 960});
+  }
+
+  for (const mode of ['schnorr', 'shrincs']) {
+    await page.getByRole('button', {name: 'Send test coins'}).click();
+    await page.getByLabel('Recipient address').fill(mode === 'shrincs' ? destination.toUpperCase() : destination);
+    await page.getByLabel('Amount in sats').fill('50000');
+    await page.getByLabel('Signing method').selectOption(mode);
+    await page.getByRole('button', {name: 'Review transaction'}).click();
+    await page.getByRole('heading', {name: 'Review transaction'}).waitFor();
+    assert.equal(broadcast, 0);
+    await page.getByRole('button', {name: 'Sign transaction'}).click();
+    await page.getByRole('heading', {name: 'Transaction signed'}).waitFor();
+    assert.equal(broadcast, 0);
+    if (mode === 'schnorr') {
+      await page.getByRole('button', {name: 'Close dialog'}).click();
+      await page.getByRole('dialog').waitFor({state: 'hidden'});
+    } else {
+      await page.getByRole('button', {name: 'Broadcast test transaction'}).click();
+      await page.getByRole('heading', {name: 'Transaction submitted'}).waitFor();
+      assert.equal(broadcast, 1);
+    }
+  }
+  const recovered = await browser.newPage();
+  recovered.on('pageerror', error => errors.push(error.message));
+  await mockExplorer(recovered);
+  await recovered.goto(url);
+  await recovered.getByRole('button', {name: 'Restore a test wallet'}).click();
+  await recovered.getByLabel('Your 12 recovery words').fill(words.join(' '));
+  await recovered.getByRole('button', {name: 'Restore wallet', exact: true}).click();
+  await recovered.getByRole('button', {name: 'Use for this session'}).click();
+  await recovered.getByRole('heading', {name: 'Wallet overview'}).waitFor();
+  const recoveredStorage = await recovered.evaluate(() => JSON.stringify(localStorage));
+  assert.ok(!recoveredStorage.includes(words.join(' ')));
+  await recovered.close();
+  assert.deepEqual(errors, []);
+  console.log('Canopy Chromium integration passed. Encrypted reload, receiving QR, two signing routes, and one intercepted broadcast.');
+} finally {
+  await browser.close();
+  await new Promise(resolve => server.close(resolve));
+}

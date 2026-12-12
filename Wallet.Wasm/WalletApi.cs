@@ -1,0 +1,335 @@
+using System.Security.Cryptography;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using NBitcoin;
+using NBitcoin.Crypto;
+
+namespace Wallet.Wasm;
+
+internal static class WalletApi
+{
+    internal const int MaxInputs = 50;
+    private const long MaxMoney = 2_100_000_000_000_000;
+    private const int StandardMaxVsize = 100_000;
+    private static SignetKeys? active;
+
+    public static string Invoke(string json)
+    {
+        WalletReply reply;
+        try
+        {
+            if (json.Length > 20_000_000)
+                throw new WalletInputException("The transaction request is too large.");
+            using var document = JsonDocument.Parse(json);
+            var request = document.RootElement;
+            reply = ReadString(request, "op", 16) switch
+            {
+                "create" => Create(),
+                "restore" => Restore(ReadString(request, "words", 320)),
+                "lock" => Lock(),
+                "addresses" => Addresses(RequireWallet(), request),
+                "quote" => Payment(RequireWallet(), request, false),
+                "sign" => Payment(RequireWallet(), request, true),
+                _ => throw new WalletInputException("Unsupported wallet action.")
+            };
+        }
+        catch (WalletInputException error)
+        {
+            reply = new(false, Error: error.Message);
+        }
+        catch (Exception error) when (error is JsonException or FormatException or ArgumentException or
+                                      InvalidOperationException or OverflowException or IOException)
+        {
+            reply = new(false, Error: "The wallet request is invalid.");
+        }
+        catch (CryptographicException)
+        {
+            reply = new(false, Error: "Cryptographic verification failed. Discard this transaction.");
+        }
+        return JsonSerializer.Serialize(reply, WalletJson.Default.WalletReply);
+    }
+
+    private static WalletReply Create()
+    {
+        byte[] entropy = RandomNumberGenerator.GetBytes(16);
+        try
+        {
+            var mnemonic = new Mnemonic(Wordlist.English, entropy);
+            Replace(new SignetKeys(mnemonic));
+            return new(true, Id: active!.Id, Words: mnemonic.ToString());
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(entropy);
+        }
+    }
+
+    private static WalletReply Restore(string words)
+    {
+        var mnemonic = new Mnemonic(words.ToLowerInvariant(), Wordlist.English);
+        if (mnemonic.Words.Length != 12)
+            throw new WalletInputException("Enter the wallet's 12 English recovery words.");
+        if (!mnemonic.IsValidChecksum)
+            throw new WalletInputException("The recovery words did not pass the BIP39 checksum.");
+        Replace(new SignetKeys(mnemonic));
+        return new(true, Id: active!.Id);
+    }
+
+    private static WalletReply Lock()
+    {
+        Replace(null);
+        return new(true);
+    }
+
+    private static SignetKeys RequireWallet() => active ?? throw new WalletInputException("Unlock the wallet first.");
+
+    private static void Replace(SignetKeys? next)
+    {
+        active?.Dispose();
+        active = next;
+    }
+
+    private static WalletReply Addresses(SignetKeys keys, JsonElement request)
+    {
+        uint branch = (uint)ReadInteger(request, "branch", 0, 1);
+        uint start = (uint)ReadInteger(request, "start", 0, SignetKeys.MaxIndex);
+        int count = (int)ReadInteger(request, "count", 1, 1000);
+        SignetKeys.Validate(branch, checked(start + (uint)count - 1));
+        var addresses = new string[count];
+        for (int i = 0; i < count; i++)
+            addresses[i] = keys.Output(branch, start + (uint)i).Address;
+        return new(true, Addresses: addresses);
+    }
+
+    private static WalletReply Payment(SignetKeys keys, JsonElement request, bool sign)
+    {
+        string address = ReadString(request, "address", 90);
+        Script recipient = Destination(address);
+        long amount = ReadInteger(request, "amount", 0, MaxMoney);
+        long rate = ReadInteger(request, "rate", 1, 1000);
+        bool usePq = ReadString(request, "mode", 7) switch
+        {
+            "schnorr" => false,
+            "shrincs" => true,
+            _ => throw new WalletInputException("Select Schnorr or SHRINCS signing.")
+        };
+
+        uint changeIndex = (uint)ReadInteger(request, "changeIndex", 0, SignetKeys.MaxIndex);
+        Script changeScript = keys.Output(1, changeIndex).ScriptPubKey;
+        if (recipient == changeScript && amount != 0)
+            throw new WalletInputException("Choose a destination distinct from the pending change address.");
+
+        var coins = ReadCoins(request);
+        var plan = Plan(keys, recipient, changeScript, amount, coins, rate, usePq);
+        string? hex = null;
+        string? txid = null;
+        if (sign)
+        {
+            Sign(keys, plan.Transaction, plan.Selected, usePq);
+            int finalSize = plan.Transaction.GetVirtualSize();
+            if (finalSize != plan.Vsize || finalSize > StandardMaxVsize ||
+                plan.Transaction.Check() != TransactionCheckResult.Success ||
+                plan.Fee < finalSize * rate ||
+                plan.Total - plan.Transaction.TotalOut.Satoshi != plan.Fee)
+                throw new CryptographicException("Final transaction failed wallet checks.");
+            hex = plan.Transaction.ToHex();
+            txid = plan.Transaction.GetHash().ToString();
+        }
+
+        return new(true, Amount: plan.Amount, Fee: plan.Fee, Total: plan.Total, Change: plan.Change,
+            Vsize: plan.Vsize, Inputs: plan.Selected.Count, Selected: plan.Selected.Select(coin =>
+                new SelectedCoin(coin.Outpoint.Hash.ToString(), coin.Outpoint.N)).ToArray(), Hex: hex, Txid: txid);
+    }
+
+    private static PaymentPlan Plan(SignetKeys keys, Script recipient, Script changeScript, long amount,
+        List<SpendCoin> coins, long rate, bool usePq)
+    {
+        var transaction = Bitcoin.Instance.Shrincsnet.CreateTransaction();
+        transaction.Version = 2;
+        var payment = transaction.Outputs.Add(Money.Satoshis(amount), recipient);
+        long minimumPayment = payment.GetDustThreshold().Satoshi;
+        if (amount > 0 && amount < minimumPayment)
+            throw new WalletInputException("Increase the amount above the destination's dust threshold.");
+
+        var selected = new List<SpendCoin>();
+        byte[] placeholder = new byte[usePq ? ShrincsPublicKey.StatelessSignatureSize : 64];
+        int witnessSize = keys.Output(1, 0).Witness(placeholder, usePq).ToBytes().Length;
+        long inputFee = rate * (41 + witnessSize / 4);
+        long total = 0;
+        foreach (var coin in coins)
+        {
+            if (coin.Value <= inputFee)
+                break;
+            if (selected.Count == MaxInputs)
+            {
+                if (amount == 0)
+                    throw new WalletInputException("Send a smaller amount to spend at most 50 inputs at once.");
+                break;
+            }
+
+            var output = keys.Output(coin.Branch, coin.Index);
+            transaction.Inputs.Add(coin.Outpoint).WitScript = output.Witness(placeholder, usePq);
+            selected.Add(coin);
+            total += coin.Value;
+            if (total > MaxMoney)
+                throw new WalletInputException("The selected funding amount exceeds the Bitcoin supply.");
+
+            if (amount == 0)
+                continue;
+
+            long feeWithoutChange = transaction.GetVirtualSize() * rate;
+            if (total - amount < feeWithoutChange)
+                continue;
+            var change = transaction.Outputs.Add(Money.Zero, changeScript);
+            int vsize = transaction.GetVirtualSize();
+            long fee = vsize * rate;
+            long changeValue = total - amount - fee;
+            if (changeValue >= change.GetDustThreshold().Satoshi)
+            {
+                change.Value = Money.Satoshis(changeValue);
+                return new(transaction, selected, total, amount, fee, changeValue, vsize);
+            }
+
+            transaction.Outputs.RemoveAt(1);
+            return new(transaction, selected, total, amount, total - amount, 0, transaction.GetVirtualSize());
+        }
+
+        int finalSize = transaction.GetVirtualSize();
+        long noChangeFee = finalSize * rate;
+        if (amount != 0 || total - noChangeFee < minimumPayment)
+            throw new WalletInputException("Insufficient funds for the amount and fee using up to 50 spendable inputs.");
+        payment.Value = Money.Satoshis(total - noChangeFee);
+        return new(transaction, selected, total, payment.Value.Satoshi, noChangeFee, 0, finalSize);
+    }
+
+    private static void Sign(SignetKeys keys, Transaction tx, List<SpendCoin> coins, bool usePq)
+    {
+        var outputs = coins.Select(coin => keys.Output(coin.Branch, coin.Index)).ToArray();
+        var prevouts = new TxOut[coins.Count];
+        var parsed = new Dictionary<uint256, Transaction>();
+        for (int i = 0; i < coins.Count; i++)
+        {
+            var coin = coins[i];
+            uint256 hash = coin.Outpoint.Hash;
+            if (!parsed.TryGetValue(hash, out var funding))
+            {
+                if (string.IsNullOrEmpty(coin.Raw) || coin.Raw.Length > 8_000_000 ||
+                    !Transaction.TryParse(coin.Raw, Bitcoin.Instance.Shrincsnet, out funding) ||
+                    !funding.ToHex().Equals(coin.Raw, StringComparison.OrdinalIgnoreCase) || funding.GetHash() != hash)
+                    throw new WalletInputException("Could not verify a funding transaction from the network.");
+                parsed.Add(hash, funding);
+            }
+            if (coin.Outpoint.N >= funding.Outputs.Count)
+                throw new WalletInputException("A funding output is missing.");
+            var prevout = funding.Outputs[coin.Outpoint.N];
+            if (prevout.Value.Satoshi != coin.Value || prevout.ScriptPubKey != outputs[i].ScriptPubKey)
+                throw new WalletInputException("A funding output does not match the derived wallet address or amount.");
+            prevouts[i] = prevout;
+        }
+
+        var precomputed = tx.PrecomputeTransactionData(prevouts);
+        using var receivePq = usePq && coins.Any(coin => coin.Branch == 0) ? keys.Shrincs(0) : null;
+        using var changePq = usePq && coins.Any(coin => coin.Branch == 1) ? keys.Shrincs(1) : null;
+        for (int i = 0; i < coins.Count; i++)
+        {
+            var coin = coins[i];
+            byte[] signature;
+            if (usePq)
+                signature = outputs[i].SignShrincs(tx, precomputed, i, (coin.Branch == 0 ? receivePq : changePq)!);
+            else
+            {
+                using var key = keys.Schnorr(coin.Branch, coin.Index);
+                signature = outputs[i].SignSchnorr(tx, precomputed, i, key);
+            }
+            tx.Inputs[i].WitScript = outputs[i].Witness(signature, usePq);
+        }
+    }
+
+    internal static Script Destination(string address)
+    {
+        byte[] program;
+        byte version;
+        try
+        {
+            program = Bitcoin.Instance.Shrincsnet.GetBech32Encoder(Bech32Type.TAPROOT_ADDRESS, true)!.Decode(address, out version);
+        }
+        catch (FormatException)
+        {
+            throw new WalletInputException("Enter a valid tb1q, tb1p or tb1z address.");
+        }
+
+        if (version == 0 ? program.Length is not (20 or 32) : version is not (1 or 2) || program.Length != 32)
+            throw new WalletInputException("Enter a supported tb1q, tb1p or tb1z address.");
+        return new Script([version == 0 ? (byte)0 : (byte)(0x50 + version), (byte)program.Length, .. program]);
+    }
+
+    private static List<SpendCoin> ReadCoins(JsonElement request)
+    {
+        if (!request.TryGetProperty("coins", out var array) || array.ValueKind != JsonValueKind.Array ||
+            array.GetArrayLength() > 2000)
+            throw new WalletInputException("Select at most 2,000 candidate funding outputs.");
+
+        var coins = new List<SpendCoin>();
+        var seen = new HashSet<OutPoint>();
+        foreach (var item in array.EnumerateArray())
+        {
+            string id = ReadString(item, "txid", 64);
+            if (id.Length != 64 || !uint256.TryParse(id, out var hash) || hash == uint256.Zero)
+                throw new WalletInputException("A funding transaction ID is invalid.");
+            var outpoint = new OutPoint(hash, (uint)ReadInteger(item, "vout", 0, uint.MaxValue - 1));
+            if (!seen.Add(outpoint))
+                throw new WalletInputException("The funding outputs contain a duplicate.");
+
+            long value = ReadInteger(item, "value", 1, MaxMoney);
+            uint branch = (uint)ReadInteger(item, "branch", 0, 1);
+            uint index = (uint)ReadInteger(item, "index", 0, SignetKeys.MaxIndex);
+            string? raw = item.TryGetProperty("raw", out var rawValue) && rawValue.ValueKind == JsonValueKind.String
+                ? rawValue.GetString()
+                : null;
+            coins.Add(new(outpoint, value, branch, index, raw));
+        }
+        if (coins.Count == 0)
+            throw new WalletInputException("No spendable outputs found.");
+
+        return coins.OrderByDescending(coin => coin.Value)
+            .ThenBy(coin => coin.Outpoint.Hash)
+            .ThenBy(coin => coin.Outpoint.N)
+            .ToList();
+    }
+
+    private static string ReadString(JsonElement objectValue, string property, int limit)
+    {
+        if (objectValue.ValueKind == JsonValueKind.Object && objectValue.TryGetProperty(property, out var value) &&
+            value.ValueKind == JsonValueKind.String && value.GetString() is { Length: > 0 } content &&
+            content.Length <= limit)
+            return content;
+        throw new WalletInputException("The wallet request has a missing or invalid field.");
+    }
+
+    private static long ReadInteger(JsonElement objectValue, string property, long min, long max)
+    {
+        if (objectValue.ValueKind == JsonValueKind.Object && objectValue.TryGetProperty(property, out var value) &&
+            value.ValueKind == JsonValueKind.Number && value.TryGetInt64(out long number) && number >= min && number <= max)
+            return number;
+        throw new WalletInputException(property == "rate"
+            ? "Enter a whole fee rate between 1 and 1,000 sat/vB."
+            : "The wallet request has a missing or invalid amount or index.");
+    }
+
+    private sealed record SpendCoin(OutPoint Outpoint, long Value, uint Branch, uint Index, string? Raw);
+    private sealed record PaymentPlan(Transaction Transaction, List<SpendCoin> Selected, long Total, long Amount,
+        long Fee, long Change, int Vsize);
+}
+
+internal sealed class WalletInputException(string message) : Exception(message);
+
+internal sealed record WalletReply(bool Ok, string? Error = null, string? Id = null, string? Words = null,
+    string[]? Addresses = null, long? Amount = null, long? Fee = null, long? Total = null, long? Change = null,
+    int? Vsize = null, int? Inputs = null, SelectedCoin[]? Selected = null, string? Hex = null, string? Txid = null);
+
+internal sealed record SelectedCoin(string Txid, uint Vout);
+
+[JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase,
+    DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull)]
+[JsonSerializable(typeof(WalletReply))]
+internal sealed partial class WalletJson : JsonSerializerContext;

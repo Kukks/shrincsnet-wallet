@@ -1,0 +1,67 @@
+name: Test and deploy wallet
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wallet-pages-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          global-json-file: global.json
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+      - name: Install browser WASM tools
+        run: dotnet workload install wasm-tools --version 10.0.301
+      - name: Build static wallet
+        shell: pwsh
+        run: ./scripts/build.ps1
+      - name: Run unit tests
+        run: |
+          node --test tests/*.test.mjs
+          dotnet run -c Release --project tests/Signer/Signer.csproj
+      - name: Install test browser
+        run: |
+          npm install --prefix "$RUNNER_TEMP/wallet-test" --no-audit --no-fund --ignore-scripts playwright@1.61.1
+          "$RUNNER_TEMP/wallet-test/node_modules/.bin/playwright" install --with-deps chromium
+          echo "WALLET_PLAYWRIGHT_MODULE=$RUNNER_TEMP/wallet-test/node_modules/playwright/index.mjs" >> "$GITHUB_ENV"
+      - name: Verify the wallet in Chromium
+        run: |
+          node scripts/build-smoke.mjs dist
+          node tests/wallet.browser.mjs dist
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        if: github.ref == 'refs/heads/main'
+        with:
+          path: dist
+          include-hidden-files: true
+
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to Pages
+        id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <meta name="description" content="Canopy is an experimental self-custody wallet for SHRINCSnet test coins.">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'self' https://mempool.shrincsnet.com; worker-src 'self'; script-src 'self' 'wasm-unsafe-eval'; form-action 'none'; base-uri 'none'; object-src 'none'">
+  <meta name="referrer" content="no-referrer">
+  <title>Canopy Wallet</title>
+  <link rel="icon" href="./assets/canopy.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="./styles.css">
+  <script type="module" src="./app.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="./" aria-label="Canopy home"><img src="./assets/canopy.svg" width="36" height="36" alt="">Canopy</a>
+    <div class="topright">
+      <a class="testnet" href="https://shrincsnet.com/" target="_blank" rel="noopener noreferrer">SHRINCSnet</a>
+      <button id="open-settings" type="button" class="quiet" hidden>Settings</button>
+    </div>
+  </header>
+  <main>
+    <div id="notice" class="notice" role="status" hidden></div>
+    <section id="welcome" class="welcome" aria-labelledby="welcome-title">
+      <figure class="scene">
+        <img src="./assets/canopy-landscape.svg" alt="" width="780" height="900">
+        <figcaption><span class="sun-dot"></span> A wallet for Bitcoin's post-quantum testnet</figcaption>
+      </figure>
+      <div class="welcome-content">
+        <div class="setup-content">
+          <span class="kicker"><span class="sun-dot"></span> TEST NETWORK</span>
+          <h1 id="welcome-title">Your test coins.<br>Your keys.</h1>
+          <p>Send and receive on SHRINCSnet. Try Schnorr and SHRINCS signatures with keys held in your browser.</p>
+          <p class="fine">Use a fresh test wallet and valueless test coins. Never enter a real wallet phrase.</p>
+          <div class="actions">
+            <button type="button" id="create" class="primary">Create test wallet</button>
+            <button type="button" id="restore" class="secondary">Restore a test wallet</button>
+            <button type="button" id="unlock" class="primary" hidden>Unlock wallet</button>
+          </div>
+          <p id="startup" class="fine" role="status">Starting wallet engine…</p>
+        </div>
+      </div>
+    </section>
+    <section id="dashboard" aria-labelledby="dashboard-title" hidden>
+      <div class="dashboard-head"><div><p class="kicker">YOUR TEST WALLET</p><h1 id="dashboard-title">Wallet overview</h1></div><button id="refresh" class="secondary" type="button">Refresh balance</button></div>
+      <div class="dashboard-grid">
+        <div class="wallet-card">
+          <div class="wallet-card-top"><span>Available balance</span><span id="chain-status" class="wallet-status">Checking connection</span></div>
+          <p class="balance"><span id="balance">—</span> <small>sats</small></p>
+          <p id="pending" class="pending" hidden></p>
+          <div class="wallet-actions"><button type="button" id="receive" class="inverse">Receive</button><button type="button" id="send" class="outline">Send test coins</button></div>
+        </div>
+        <aside class="guide" id="guide-faucet"><span class="kicker">GET STARTED</span><h2>Get test coins</h2><p>Copy a receiving address and use the SHRINCSnet faucet to fund it with test coins.</p><button id="guide-receive" class="link-button" type="button">Open receiving address <span aria-hidden="true">→</span></button></aside>
+        <aside class="guide" id="guide-spend" hidden><span class="kicker">WALLET POLICY</span><h2>Two ways to spend</h2><p>Either signature can spend an output. A Schnorr signature is 64 bytes. Canopy’s stateless SHRINCS signature is 5,777 bytes.</p><button id="guide-send" class="link-button" type="button">Open payment form <span aria-hidden="true">→</span></button></aside>
+      </div>
+      <section class="activity" aria-labelledby="activity-title"><div class="activity-head"><h2 id="activity-title">Activity</h2><a href="https://mempool.shrincsnet.com/" target="_blank" rel="noopener noreferrer">Network explorer ↗</a></div><p id="activity-empty" class="empty">Sync your wallet to see transactions here.</p><ul id="activity-list"></ul></section>
+    </section>
+  </main>
+  <footer class="footer"><span><strong>Canopy</strong> · Experimental SHRINCSnet wallet</span><a href="https://github.com/Kukks/shrincsnet-wallet" target="_blank" rel="noopener noreferrer">Source on GitHub ↗</a></footer>
+  <dialog id="wallet-dialog" aria-labelledby="dialog-title">
+    <div class="modal-head"><h2 id="dialog-title"></h2><button class="close" type="button" aria-label="Close dialog">×</button></div>
+    <div id="dialog-content"></div>
+  </dialog>
+  <noscript><p class="notice">Enable JavaScript to run the wallet's WebAssembly engine.</p></noscript>
+</body>
+</html>
