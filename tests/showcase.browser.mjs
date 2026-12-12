@@ -40,6 +40,11 @@ try {
   const page = await browser.newPage({ viewport: { width: 1440, height: 980 } });
   page.on('pageerror', error => failures.push(error.message));
   page.setDefaultTimeout(45000);
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator.clipboard, 'writeText', {
+      value: async value => { window.copiedHex = value; }
+    });
+  });
   await page.route('**/*', route =>
     route.request().url().startsWith(url) ? route.continue() : route.abort());
   await page.goto(url);
@@ -88,21 +93,35 @@ try {
   }, smokeWords);
 
   const tree = page.locator('#canopy-tree');
-  await tree.getByRole('heading', { name: 'Schnorr', exact: true }).waitFor();
-  await tree.getByRole('heading', { name: 'SHRINCS', exact: true }).waitFor();
-  assert.ok(await tree.getByText('OP_CHECKSIG', { exact: true }).isVisible());
-  assert.ok(await tree.getByText('OP_CHECKSHRINCS', { exact: true }).isVisible());
-  assert.ok(await tree.getByText('OP_DROP', { exact: true }).isVisible());
+  const paths = tree.getByRole('tablist', { name: 'Spend paths' });
+  const tabs = ['Schnorr', 'SHRINCS'].map(name => paths.getByRole('tab', { name, exact: true }));
+  const panel = tree.getByRole('tabpanel');
+  const proof = panel.locator('.canopy-leaf-evidence');
+  const proofToggle = proof.locator(':scope > summary');
+  await tabs[0].waitFor();
+  assert.equal(await tabs[0].getAttribute('aria-selected'), 'true');
+  for (const opcode of ['OP_CHECKSIG', 'OP_CHECKSHRINCS', 'OP_DROP']) {
+    assert.ok(await tree.locator('.canopy-branch-opcodes').getByText(opcode, { exact: true }).isVisible());
+  }
+  await tabs[0].focus();
+  await tabs[0].press('ArrowRight');
+  assert.equal(await tabs[1].getAttribute('aria-selected'), 'true');
+  assert.equal(await tabs[1].evaluate(button => button === document.activeElement), true);
+  await tabs[1].press('Home');
+  assert.equal(await tabs[0].getAttribute('aria-selected'), 'true');
   assert.equal(await tree.locator('.canopy-root > code').textContent(), first.tree.root);
   const derivation = tree.getByText('Key derivation · Canopy v1', { exact: true });
   await derivation.click();
   assert.ok(await tree.getByText("m/1212433201'/1'/2'/1850'/0/0", { exact: true }).isVisible());
   assert.ok(await tree.getByText("m/1212433201'/1'/2'/1850'/0'/0'", { exact: true }).isVisible());
   await derivation.click();
-  await tree.getByText('Script and control proof').last().click();
-  assert.ok(await tree.getByText(first.tree.leaves[1].control, { exact: true }).isVisible());
-  assert.ok(await tree.locator('.canopy-leaf-pq').getByText(first.tree.leaves[0].hash, { exact: true }).isVisible());
-  await tree.getByText('Script and control proof').last().click();
+  await tabs[1].click();
+  await proofToggle.click();
+  for (const [label, hex] of [['Control block · 33 B', first.tree.leaves[1].control], ['Sibling leaf hash', first.tree.leaves[0].hash]]) {
+    const row = proof.locator('.canopy-proof-value').filter({ has: page.getByText(label, { exact: true }) });
+    await row.locator('summary').click();
+    assert.ok(await row.getByText(hex, { exact: true }).isVisible());
+  }
   assert.equal(await page.locator('.canopy-address-row').count(), 40);
   await page.getByLabel('Filter watched addresses').selectOption('change');
   assert.equal(await page.locator('.canopy-address-row').count(), 20);
@@ -114,6 +133,8 @@ try {
     const root = document.querySelector('#canopy-tree .canopy-root > code');
     return root && root.textContent !== previous;
   }, first.tree.root);
+  assert.equal(await tabs[1].getAttribute('aria-selected'), 'true');
+  assert.equal(await proof.getAttribute('open'), null);
   await derivation.click();
   assert.ok(await tree.getByText("m/1212433201'/1'/2'/1850'/1/19", { exact: true }).isVisible());
   assert.ok(await tree.getByText("m/1212433201'/1'/2'/1850'/1'/0'", { exact: true }).isVisible());
@@ -131,6 +152,92 @@ try {
   if (shots) await page.screenshot({ path: join(shots, 'canopy-balance-breakdown.png') });
   await page.getByText('Balance breakdown', { exact: true }).click();
   if (shots) await page.screenshot({ path: join(shots, 'canopy-p2mr-desktop.png'), fullPage: true });
+
+  for (const width of [320, 360, 390, 430, 768]) {
+    await page.setViewportSize({ width, height: 844 });
+    await page.evaluate(() => window.scrollTo(0, 0));
+    const refresh = page.getByRole('button', { name: 'Refresh balance', exact: true });
+    const refreshBox = await refresh.boundingBox();
+    const titleBox = await page.locator('#dashboard-title').boundingBox();
+    assert.ok(refreshBox.x >= titleBox.x + titleBox.width - 1
+      && refreshBox.y < titleBox.y + titleBox.height, `Refresh must stay beside the heading at ${width}px`);
+    const actions = await Promise.all(['#receive', '#send', '#open-faucet'].map(id => page.locator(id).boundingBox()));
+    assert.ok(actions.every(box => Math.abs(box.y - actions[0].y) < 1 && box.width >= 44 && box.height >= 44),
+      `Wallet actions must stay in one readable row at ${width}px`);
+    const activityBox = await page.locator('#activity-list li').first().boundingBox();
+    const showcaseBox = await page.locator('#canopy-showcase').boundingBox();
+    assert.ok(activityBox.y < 844 && activityBox.y + activityBox.height < showcaseBox.y,
+      `The first activity should be visible before the explorer at ${width}px`);
+    if (shots && width === 360) await page.screenshot({ path: join(shots, 'after-360-dashboard.png') });
+
+    for (const [index, leaf] of first.tree.leaves.entries()) {
+      await tabs[index].click();
+      assert.equal(await panel.count(), 1);
+      assert.equal(await tabs[index].getAttribute('aria-selected'), 'true');
+      if (width <= 760) {
+        const names = await panel.locator('.canopy-opcodes code').allTextContents();
+        assert.deepEqual(names, leaf.opcodes.map(op => op.name));
+        assert.ok(await panel.locator('.canopy-opcodes').isVisible());
+      }
+      await proofToggle.click();
+      const branchBox = await paths.boundingBox();
+      const proofBox = await proof.boundingBox();
+      assert.ok(proofBox.width >= branchBox.width - 40,
+        `Expanded ${leaf.name} proof should use the tree width at ${width}px`);
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), width);
+      if (shots && width === 360) {
+        await tree.screenshot({ path: join(shots, `after-360-${leaf.name.toLowerCase()}-proof.png`) });
+        if (index === 1) await page.screenshot({ path: join(shots, 'after-360-expanded-full.png'), fullPage: true });
+      }
+      const values = [leaf.hash, leaf.script, leaf.control, leaf.control.slice(2), leaf.opcodes.at(-2).data];
+      if (index === 1) values.push(leaf.opcodes[0].data);
+      const rows = values.map(hex => proof.locator('.canopy-proof-row').filter({ has: page.getByText(hex, { exact: true }) }));
+      for (const [field, row] of rows.entries()) {
+        const hex = values[field];
+        const fullHex = row.locator('.canopy-full-hex');
+        const reveal = row.locator('summary');
+        assert.ok(!(await fullHex.isVisible()));
+        assert.match(await reveal.locator('code').textContent(), /…/u);
+        await reveal.click();
+        assert.ok(await fullHex.isVisible());
+        assert.equal(await fullHex.textContent(), hex);
+        assert.equal(await fullHex.evaluate(code => {
+          const row = code.closest('.canopy-proof-row').getBoundingClientRect();
+          const text = document.createRange();
+          text.selectNodeContents(code);
+          return [...text.getClientRects()].some(rect => rect.left < row.left || rect.right > row.right + 1);
+        }), false, `Full ${leaf.name} proof data must wrap inside its row at ${width}px`);
+        if (shots && width === 360 && hex === leaf.script && index === 1) {
+          await tree.screenshot({ path: join(shots, 'after-360-shrincs-full-script.png') });
+        }
+        await reveal.click();
+      }
+      if (width === 360) {
+        for (const [field, row] of rows.entries()) {
+          await row.getByRole('button', { name: /^Copy / }).click();
+          assert.equal(await page.evaluate(() => window.copiedHex), values[field]);
+        }
+      }
+      await proofToggle.click();
+    }
+    if (shots && width === 360) {
+      await page.screenshot({ path: join(shots, 'after-360-full.png'), fullPage: true });
+    }
+  }
+  await page.setViewportSize({ width: 360, height: 844 });
+  await tree.getByRole('button', { name: 'Browse watched addresses', exact: true }).click();
+  assert.equal(await page.evaluate(() => document.activeElement?.id), 'canopy-watch-title');
+  await page.keyboard.press('Tab');
+  assert.equal(await page.evaluate(() => document.activeElement?.id), 'canopy-address-query');
+  await page.getByLabel('Find a watched address').fill('Change / 19');
+  await page.locator('.canopy-address-row').click();
+  await tree.getByRole('tab', { name: 'Schnorr', exact: true }).waitFor();
+  assert.ok(await tree.getByText('Change / 19', { exact: true }).isVisible());
+  assert.equal(await page.evaluate(() => document.activeElement?.id), 'canopy-tree');
+  await page.getByLabel('Find a watched address').fill('');
+  await page.getByRole('button', { name: 'Receive / 0 ' + first.tree.address }).click();
+  await tree.getByText(first.tree.root, { exact: true }).waitFor();
+  await page.setViewportSize({ width: 1440, height: 980 });
 
   const value = Buffer.alloc(8);
   value.writeBigUInt64LE(100000n);
@@ -217,7 +324,7 @@ try {
   await inspector.getByRole('button', { name: 'View address TapTree', exact: true }).click();
   await tree.getByText(first.tree.root, { exact: true }).waitFor();
   assert.deepEqual(failures, []);
-  console.log('Showcase verified with Chromium WASM, 40 watched addresses, both TapTree leaves, and a signed P2MR witness.');
+  console.log('Showcase verified with Chromium WASM, 40 watched addresses, both TapTree proofs at five narrow widths, and a signed P2MR witness.');
 } finally {
   await browser.close();
   await new Promise(done => server.close(done));

@@ -56,6 +56,7 @@
   color: var(--lab-ink);
   padding: clamp(14px, 3vw, 27px);
   min-height: 348px;
+  scroll-margin-block-start: 12px;
 }
 .canopy-tree-context,
 .canopy-root,
@@ -101,6 +102,8 @@
 .canopy-tree .canopy-copy { color: var(--lab-mint); }
 .canopy-copy:hover { background: #6aae8329; }
 .canopy-tree :focus-visible { outline-color: var(--lab-gold); }
+.canopy-tree:focus-visible { outline: 2px solid var(--lab-gold); outline-offset: -3px; }
+.canopy-address-jump { display: none; }
 .canopy-root {
   position: relative;
   display: grid;
@@ -152,32 +155,91 @@
   border-bottom: 0;
   border-radius: 11px 11px 0 0;
 }
-.canopy-branches { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; align-items: start; }
+.canopy-branches {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+.canopy-branch,
 .canopy-leaf {
   --leaf-accent: var(--lab-mint);
-  border: 1px solid #487e65;
-  border-top: 2px solid var(--leaf-accent);
-  border-radius: 8px;
-  background: #1a473b;
-  padding: 10px;
+  --leaf-edge: #5b9378;
+  --leaf-fill: #1a473b;
+  min-width: 0;
+  border: 1px solid var(--leaf-edge);
+  background: var(--leaf-fill);
+  padding: 10px 12px;
 }
+.canopy-branch-pq,
 .canopy-leaf-pq {
   --leaf-accent: var(--lab-gold);
-  border-color: #927a4e;
-  border-top-color: var(--leaf-accent);
-  background: #3a4332;
+  --leaf-edge: #a68e58;
+  --leaf-fill: #3a4332;
 }
-.canopy-leaf-heading { align-items: center; gap: 4px; }
-.canopy-leaf-heading h4 { font-size: clamp(14px, 2vw, 18px); color: var(--leaf-accent); letter-spacing: -.03em; overflow-wrap: anywhere; }
-.canopy-leaf-heading > span { color: #dbebdb; font: 11px/1.5 var(--lab-mono); }
-.canopy-opcodes {
+.canopy-branch {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: flex-start;
+  gap: 8px;
+  position: relative;
+  border-radius: 9px;
+  color: var(--lab-ink);
+  text-align: start;
+  box-shadow: none;
+}
+.canopy-branch::before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border: 1px solid var(--leaf-accent);
+  border-radius: 50%;
+  background: var(--leaf-fill);
+  position: absolute;
+  top: -4px;
+  inset-inline-start: calc(50% - 4px);
+}
+.canopy-branch[aria-selected=true],
+.canopy-branch:hover {
+  border-color: var(--leaf-accent);
+}
+.canopy-branch[aria-selected=true] {
+  box-shadow: inset 0 0 0 1px var(--leaf-accent);
+}
+.canopy-branch[aria-selected=true]::before { background: var(--leaf-accent); }
+.canopy-branch-caption {
   display: flex;
   flex-wrap: wrap;
-  gap: 4px;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 2px 6px;
+}
+.canopy-branch-caption strong {
+  color: var(--leaf-accent);
+  font-size: 17px;
+  letter-spacing: -.025em;
+}
+.canopy-branch-caption > span { color: #e0eadc; font-size: 11px; }
+.canopy-leaf-panels { margin-top: 10px; }
+.canopy-leaf {
+  border-inline-start: 3px solid var(--leaf-accent);
+  border-radius: 8px;
+}
+.canopy-leaf-heading { align-items: center; gap: 4px; }
+.canopy-leaf-heading h4 { font-size: 15px; color: var(--leaf-accent); }
+.canopy-leaf-heading > span { color: #dbebdb; font-size: 11px; }
+.canopy-opcodes,
+.canopy-branch-opcodes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.canopy-opcodes {
   margin: 9px 0;
   padding: 0;
   list-style: none;
 }
+.canopy-branch-opcodes { pointer-events: none; }
 .canopy-op {
   display: inline-flex;
   flex-wrap: wrap;
@@ -190,19 +252,72 @@
   padding: 4px 5px;
   font-size: 11px;
 }
+.canopy-branch-pq .canopy-op,
 .canopy-leaf-pq .canopy-op { background: #635434; }
 .canopy-op.canopy-push { background: #263d34; color: #d3eee0; }
 .canopy-op code { font-size: 12px; overflow-wrap: anywhere; }
 .canopy-op span { opacity: .84; font-size: 10px; }
 .canopy-leaf-evidence,
 .canopy-commitment {
-  padding: 7px 0 0;
   border-bottom: 0;
   border-color: #6c907c;
-  font-size: 11px;
+  margin: 0;
+  padding: 0;
 }
-.canopy-leaf-evidence summary,
-.canopy-commitment summary { color: var(--lab-ink); min-height: 22px; }
+.canopy-leaf-evidence > summary,
+.canopy-commitment > summary,
+.canopy-proof-value > summary {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--lab-ink);
+  font-size: 12px;
+  min-height: 36px;
+}
+.canopy-leaf-evidence > summary::before,
+.canopy-commitment > summary::before,
+.canopy-proof-value > summary::before {
+  content: "";
+  width: 5px;
+  height: 5px;
+  border: solid var(--leaf-accent, var(--lab-mint));
+  border-width: 1.5px 1.5px 0 0;
+  transform: rotate(45deg);
+}
+.canopy-leaf-evidence[open] > summary::before,
+.canopy-commitment[open] > summary::before,
+.canopy-proof-value[open] > summary::before { transform: rotate(135deg); }
+.canopy-leaf-evidence { margin-top: 6px; }
+.canopy-proof-row {
+  position: relative;
+  border-top: 1px solid #a9c5b340;
+}
+.canopy-proof-row .canopy-copy {
+  position: absolute;
+  inset-inline-end: 0;
+  top: 4px;
+  min-width: 52px;
+}
+.canopy-proof-value { border: 0; padding: 0; }
+.canopy-proof-value > summary {
+  display: grid;
+  grid-template-columns: 7px minmax(0, 9.5em) minmax(0, 1fr);
+  padding: 4px 62px 4px 3px;
+}
+.canopy-proof-value > summary > code {
+  color: var(--lab-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.canopy-full-hex {
+  display: block;
+  padding: 7px 9px;
+  margin: 2px 0 7px;
+  border-radius: 5px;
+  background: #102b25;
+  overflow-wrap: anywhere;
+}
 .canopy-data-row {
   align-items: center;
   background: #eff5ef;
@@ -216,6 +331,7 @@
 .canopy-data-content > code { white-space: pre-wrap; max-height: 12em; overflow: auto; }
 .canopy-watch { background: #f8fbf6; padding: 16px; }
 .canopy-watch-header h3 { font-size: 16px; letter-spacing: -.015em; }
+#canopy-watch-title { scroll-margin-block-start: 16px; }
 #canopy-watch-count {
   min-width: 29px;
   text-align: center;
@@ -368,35 +484,76 @@
 .canopy-witness-aux { background: var(--bar-aux); fill: var(--bar-aux); }
 .canopy-find-form button { justify-self: start; }
 .canopy-find-form p { margin: 0; }
+@media (min-width: 761px) {
+  .canopy-leaf .canopy-opcodes {
+    position: absolute;
+    clip-path: inset(50%);
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    white-space: nowrap;
+  }
+  .canopy-watch { display: flex; flex-direction: column; }
+  #canopy-addresses { flex: 1 1 0; min-height: 282px; max-height: none; }
+}
 @media (max-width: 760px) {
   .canopy-lab-layout { grid-template-columns: minmax(0, 1fr); }
-  .canopy-tree { min-height: 300px; }
+  .canopy-tree { min-height: 0; }
+  .canopy-branch-opcodes { display: none; }
+  .canopy-branch { min-height: 64px; }
+  .canopy-branch-caption { flex-direction: column; }
+  .canopy-address-jump {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    color: var(--lab-mint);
+    background: transparent;
+    border: 0;
+    padding: 0 4px;
+    min-height: 44px;
+    font-size: 12px;
+    text-decoration: underline;
+    text-underline-offset: 3px;
+  }
+  .canopy-address-jump > span { text-decoration: none; }
+  .canopy-tree-graph { margin-block-start: 4px; }
+  .canopy-connectors { height: 27px; }
+  .canopy-connectors::before { height: 12px; }
+  .canopy-connectors::after { top: 12px; }
+  .canopy-tree .canopy-copy,
+  .canopy-leaf-evidence > summary,
+  .canopy-commitment > summary,
+  .canopy-watch-controls input,
+  .canopy-watch-controls select { min-height: 44px; }
+  .canopy-root .canopy-copy { top: 5px; }
+  .canopy-root-label { min-height: 35px; }
+  .canopy-proof-value > summary { min-height: 52px; }
   #canopy-addresses { max-height: 204px; }
-  .canopy-inspect-button { font-size: 12px; padding-inline: 8px; }
+  .canopy-inspect-button { font-size: 12px; padding-inline: 10px; }
 }
 @media (max-width: 440px) {
   .canopy-tx-facts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .canopy-lab-header { align-items: flex-start; flex-wrap: wrap; }
-  .canopy-tree code { font-size: 11px; }
-  .canopy-leaf { padding: 7px 6px; }
-  .canopy-leaf .canopy-op code { font-size: 10px; }
-  .canopy-leaf .canopy-copy { margin-left: auto; }
-  .canopy-leaf .canopy-data-row { flex-wrap: wrap; }
+  .canopy-lab-header { flex-wrap: wrap; gap: 10px; }
+  .canopy-lab-title { gap: 7px; }
+  .canopy-lab-mark { width: 22px; height: 22px; }
+  .canopy-lab-title p { font-size: 12px; }
+  .canopy-leaf { padding-inline: 10px; }
+  .canopy-proof-value > summary {
+    grid-template-columns: 7px minmax(0, 1fr);
+    grid-template-rows: auto auto;
+    align-content: center;
+    gap: 1px 7px;
+  }
+  .canopy-proof-value > summary::before { grid-row: 1 / -1; }
   .canopy-input > summary { grid-template-columns: auto auto minmax(0, 1fr); }
   .canopy-input > summary > code { grid-column: 2 / -1; }
 }
 
-.canopy-leaf-method {
-  color: #d3e7d8;
-  font-size: 12px;
-  line-height: 1.3;
-  margin: 4px 0 0;
-}
 .canopy-tag-explainer {
   color: var(--lab-muted);
-  font-size: 12px;
-  margin: 8px 0;
-  line-height: 1.45;
+  font-size: 13px;
+  margin: 5px 0 10px;
+  line-height: 1.5;
 }
 .canopy-proof-diagram {
   display: grid;

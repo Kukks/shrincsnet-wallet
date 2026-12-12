@@ -47,7 +47,13 @@
     </section>
     <section id="dashboard" aria-labelledby="dashboard-title" hidden>
       <p id="session-reminder" class="fine session-reminder" hidden>Session only · Back up or save in Settings before reloading.</p>
-      <div class="dashboard-head"><div><p class="kicker">YOUR TEST WALLET</p><h1 id="dashboard-title">Wallet overview</h1></div><button id="refresh" class="secondary" type="button">Refresh balance</button></div>
+      <div class="dashboard-head">
+        <div><p class="kicker">YOUR TEST WALLET</p><h1 id="dashboard-title">Wallet overview</h1></div>
+        <button id="refresh" class="secondary" type="button" aria-label="Refresh balance" title="Refresh balance">
+          <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 5v5h-5m5-.5a8 8 0 1 0 .1 4.5"/></svg>
+          <span>Refresh balance</span>
+        </button>
+      </div>
       <div class="dashboard-grid">
         <div class="wallet-card">
           <div class="wallet-card-top"><span>Wallet balance</span><span id="chain-status" class="wallet-status">Checking connection</span></div>
@@ -85,9 +91,9 @@
             <button type="button" class="secondary canopy-inspect-button" id="canopy-find-tx">Inspect transaction</button>
           </div>
           <div class="canopy-lab-layout">
-            <section class="canopy-tree" id="canopy-tree" aria-label="Selected address TapTree"></section>
+            <section class="canopy-tree" id="canopy-tree" aria-label="Selected address TapTree" tabindex="-1"></section>
             <section class="canopy-watch" aria-labelledby="canopy-watch-title">
-              <div class="canopy-watch-header"><h3 id="canopy-watch-title">Watched addresses</h3><span id="canopy-watch-count"></span></div>
+              <div class="canopy-watch-header"><h3 id="canopy-watch-title" tabindex="-1">Watched addresses</h3><span id="canopy-watch-count"></span></div>
               <div class="canopy-watch-controls">
                 <label class="canopy-sr-only" for="canopy-address-query">Find a watched address</label>
                 <input type="search" id="canopy-address-query" placeholder="Find an address or index" spellcheck="false">

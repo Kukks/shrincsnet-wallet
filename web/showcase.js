@@ -23,6 +23,8 @@ let treeRequest = 0;
 let inspectRequest = 0;
 let snapshotId;
 let addressSignature;
+let selectedLeaf;
+const narrowTree = window.matchMedia('(max-width: 760px)');
 
 function node(tag, value = '', className = '') {
   const element = document.createElement(tag);
@@ -51,7 +53,7 @@ function copyControl(text, label) {
       await navigator.clipboard.writeText(text);
       button.textContent = 'Copied';
     } catch {
-      button.textContent = 'Copy unavailable';
+      button.textContent = 'Retry';
     }
     setTimeout(() => { button.textContent = 'Copy'; }, 1400);
   }, 'canopy-copy');
@@ -68,15 +70,17 @@ function dataRow(label, hex, copy = true) {
   return row;
 }
 
+function opcodeToken(op, tag) {
+  const item = node(tag, '', op.data === undefined ? 'canopy-op' : 'canopy-op canopy-push');
+  item.append(node('code', op.name));
+  if (op.data !== undefined) item.append(node('span', brief(op.data, 6, 4)));
+  return item;
+}
+
 function opcodes(ops) {
   const list = node('ol', '', 'canopy-opcodes');
   list.setAttribute('aria-label', 'Script opcodes in execution order');
-  for (const op of ops) {
-    const item = node('li', '', op.data === undefined ? 'canopy-op' : 'canopy-op canopy-push');
-    item.append(node('code', op.name));
-    if (op.data !== undefined) item.append(node('span', brief(op.data, 6, 4)));
-    list.append(item);
-  }
+  for (const op of ops) list.append(opcodeToken(op, 'li'));
   return list;
 }
 
@@ -86,25 +90,98 @@ function detailBlock(title, className = '') {
   return details;
 }
 
-function leafView(leaf) {
+function proofRow(label, hex) {
+  const row = node('div', '', 'canopy-proof-row');
+  const value = detailBlock('', 'canopy-proof-value');
+  const preview = node('code', brief(hex, 12, 8));
+  preview.setAttribute('aria-hidden', 'true');
+  value.firstElementChild.append(node('span', label), preview);
+  value.append(node('code', hex, 'canopy-full-hex'));
+  row.append(value, copyControl(hex, label));
+  return row;
+}
+
+function leafView(leaf, id, tabId) {
   const pq = leaf.name === 'SHRINCS';
   const branch = node('article', '', 'canopy-leaf ' + (pq ? 'canopy-leaf-pq' : 'canopy-leaf-schnorr'));
+  branch.id = id;
+  branch.tabIndex = 0;
+  branch.setAttribute('role', 'tabpanel');
+  branch.setAttribute('aria-labelledby', tabId);
   const header = node('div', '', 'canopy-leaf-heading');
-  header.append(node('h4', leaf.name), node('span', '0x' + leaf.version.toString(16).padStart(2, '0')));
-  const method = pq ? '5,777 B signature · Stateless hash-based' : '64 B signature · BIP340';
-  branch.append(header, node('p', method, 'canopy-leaf-method'), opcodes(leaf.opcodes));
+  header.append(node('h4', pq ? 'Stateless hash-based' : 'BIP340 Schnorr'),
+    node('span', 'Leaf version 0x' + leaf.version.toString(16).padStart(2, '0')));
+  branch.append(header, opcodes(leaf.opcodes));
   const evidence = detailBlock('Script and control proof', 'canopy-leaf-evidence');
   const publicKey = leaf.opcodes.find(op => op.data?.length === (pq ? 96 : 64))?.data;
-  evidence.append(dataRow('Leaf hash', leaf.hash));
-  if (publicKey) evidence.append(dataRow('Public key · ' + bytes(publicKey), publicKey));
+  evidence.append(proofRow('Leaf hash', leaf.hash));
+  if (publicKey) evidence.append(proofRow('Public key · ' + bytes(publicKey), publicKey));
   if (pq && leaf.opcodes[0]?.data?.length === 64 && leaf.opcodes[1]?.name === 'OP_DROP') {
+    evidence.append(proofRow('Address tag · 32 B', leaf.opcodes[0].data));
     evidence.append(node('p', 'The 32-byte tag gives each address a distinct leaf when addresses share a SHRINCS key. OP_DROP removes the tag before checking the signature.', 'canopy-tag-explainer'));
   }
-  evidence.append(dataRow('Script · ' + bytes(leaf.script), leaf.script),
-    dataRow('Control block · ' + bytes(leaf.control), leaf.control));
-  if (leaf.control.length === 66) evidence.append(dataRow('Sibling leaf hash', leaf.control.slice(2)));
+  evidence.append(proofRow('Script · ' + bytes(leaf.script), leaf.script),
+    proofRow('Control block · ' + bytes(leaf.control), leaf.control));
+  if (leaf.control.length === 66) evidence.append(proofRow('Sibling leaf hash', leaf.control.slice(2)));
   branch.append(evidence);
   return branch;
+}
+
+function paintBranches(graph, leaves) {
+  const branches = node('div', '', 'canopy-branches');
+  branches.setAttribute('role', 'tablist');
+  branches.setAttribute('aria-label', 'Spend paths');
+  const panels = node('div', '', 'canopy-leaf-panels');
+  const choices = leaves.map(leaf => {
+    const pq = leaf.name === 'SHRINCS';
+    const id = pq ? 'canopy-leaf-pq' : 'canopy-leaf-schnorr';
+    const tab = control('', () => activate(leaf.name), 'canopy-branch ' + (pq ? 'canopy-branch-pq' : ''));
+    tab.id = id + '-tab';
+    tab.setAttribute('role', 'tab');
+    tab.setAttribute('aria-label', leaf.name);
+    tab.setAttribute('aria-controls', id);
+    const caption = node('span', '', 'canopy-branch-caption');
+    const size = node('span', pq ? '5,777 B signature' : '64 B signature');
+    size.id = id + '-size';
+    tab.setAttribute('aria-describedby', size.id);
+    caption.append(node('strong', leaf.name), size);
+    const preview = node('span', '', 'canopy-branch-opcodes');
+    preview.setAttribute('aria-hidden', 'true');
+    for (const op of leaf.opcodes) preview.append(opcodeToken(op, 'span'));
+    tab.append(caption, preview);
+    const panel = leafView(leaf, id, tab.id);
+    branches.append(tab);
+    panels.append(panel);
+    return { name: leaf.name, tab, panel };
+  });
+
+  function activate(name) {
+    selectedLeaf = choices.find(choice => choice.name === name)?.name ?? choices[0]?.name;
+    for (const choice of choices) {
+      const current = choice.name === selectedLeaf;
+      choice.tab.setAttribute('aria-selected', String(current));
+      choice.tab.tabIndex = current ? 0 : -1;
+      choice.panel.hidden = !current;
+    }
+  }
+
+  branches.addEventListener('keydown', event => {
+    const index = choices.findIndex(choice => choice.tab === event.target);
+    if (index < 0) return;
+    const last = choices.length - 1;
+    const next = {
+      ArrowLeft: index === 0 ? last : index - 1,
+      ArrowRight: index === last ? 0 : index + 1,
+      Home: 0,
+      End: last,
+    }[event.key];
+    if (next === undefined) return;
+    event.preventDefault();
+    activate(choices[next].name);
+    choices[next].tab.focus();
+  });
+  activate(selectedLeaf);
+  graph.append(branches, panels);
 }
 
 function paintTree(row, tree) {
@@ -112,6 +189,13 @@ function paintTree(row, tree) {
   const identity = node('div');
   identity.append(node('span', pathName(row), 'canopy-path'), node('code', tree.address));
   header.append(identity, copyControl(tree.address, 'address'));
+  const browse = control('Browse watched addresses', () => {
+    const heading = byId('canopy-watch-title');
+    heading.focus({ preventScroll: true });
+    heading.scrollIntoView({ block: 'start' });
+  }, 'canopy-address-jump');
+  browse.append(node('span', '↓'));
+  browse.lastElementChild.setAttribute('aria-hidden', 'true');
   const graph = node('div', '', 'canopy-tree-graph');
   const root = node('div', '', 'canopy-root');
   const label = node('div', '', 'canopy-root-label');
@@ -120,12 +204,11 @@ function paintTree(row, tree) {
   root.append(label, value, copyControl(tree.root, 'Merkle root'));
   const connectors = node('div', '', 'canopy-connectors');
   connectors.setAttribute('aria-hidden', 'true');
-  const branches = node('div', '', 'canopy-branches');
-  for (const leaf of tree.leaves) branches.append(leafView(leaf));
-  graph.append(root, connectors, branches);
+  graph.append(root, connectors);
+  paintBranches(graph, tree.leaves);
   const commitment = detailBlock('Output script', 'canopy-commitment');
   commitment.append(dataRow('Witness v2 · ' + bytes(tree.scriptPubKey), tree.scriptPubKey));
-  treeView.replaceChildren(header, graph, commitment);
+  treeView.replaceChildren(header, browse, graph, commitment);
   if (tree.derivation) {
     const { profile, schnorrPath, shrincsPath } = tree.derivation;
     const derivation = detailBlock('Key derivation · ' + profile, 'canopy-commitment');
@@ -140,8 +223,12 @@ async function selectAddress(row, focus = false) {
     treeView.replaceChildren(node('p', 'Scanning wallet addresses…', 'canopy-state'));
     return;
   }
+  const revealTree = () => {
+    treeView.focus({ preventScroll: true });
+    treeView.scrollIntoView({ block: 'start' });
+  };
   if (selected === row.address && (shownTree || loadingTree === row.address)) {
-    if (focus) treeView.scrollIntoView({ block: 'nearest' });
+    if (focus && narrowTree.matches) revealTree();
     return;
   }
   selected = row.address;
@@ -151,7 +238,7 @@ async function selectAddress(row, focus = false) {
   const request = ++treeRequest;
   const header = node('span', pathName(row), 'canopy-path');
   treeView.replaceChildren(header, node('p', 'Deriving TapTree…', 'canopy-state'));
-  if (focus && window.matchMedia('(max-width: 760px)').matches) treeView.scrollIntoView({ block: 'start' });
+  if (focus && narrowTree.matches) revealTree();
   try {
     const tree = await invoke({ op: 'tree', branch: row.branch, index: row.index });
     if (request !== treeRequest) return;
@@ -224,6 +311,7 @@ export function clearShowcase() {
   addresses = [];
   activity.clear();
   selected = undefined;
+  selectedLeaf = undefined;
   shownTree = undefined;
   loadingTree = undefined;
   snapshotId = undefined;

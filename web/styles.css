@@ -98,12 +98,24 @@ details summary { color: var(--forest-dark); cursor: pointer; font-weight: 620; 
   .scene img { object-position: center 27%; }
   .scene figcaption { padding: 13px 15px; font-size: 10px; }
   .welcome-content { padding: 27px 19px; }
-  .dashboard-head { padding-top: 14px; align-items: start; }
-  .dashboard-head button { font-size: 12px; padding-inline: 8px; }
+  .dashboard-head { padding-block: 16px; }
+}
+@media (max-width: 520px) {
+  .topbar { min-height: 62px; gap: 8px; }
+  .brand { gap: 8px; font-size: 22px; }
+  .brand img { width: 32px; height: 32px; }
+  .testnet { font-size: 12px; padding-inline: 8px; }
+  #open-settings { font-size: 13px; }
+  .dashboard-head { align-items: center; gap: 12px; padding-block: 9px 13px; }
+  .dashboard-head .kicker { display: none; }
+  .dashboard-head h1 { font-size: clamp(29px, 8.6vw, 39px); }
+  #refresh { flex: 0 0 44px; padding: 0; background: var(--paper); }
+  #refresh:hover { background: #e8f1eb; }
+  #refresh > span { display: none; }
+  #session-reminder { margin-block-end: 0; }
 }
 @media (max-width: 395px) {
   .setup-content .actions button { width: 100%; }
-  .dashboard-head { flex-wrap: wrap; }
   .topright { gap: 6px; }
   .footer { flex-wrap: wrap; }
   .words { columns: 2; }

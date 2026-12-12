@@ -255,17 +255,38 @@
   to { opacity: 1; translate: 0 0; }
 }
 @media (max-width: 740px) {
-  .dashboard-grid { grid-template-areas: "balance" "activity" "tools"; grid-template-columns: 1fr; gap: 12px; }
+  .dashboard-grid { grid-template-areas: "balance" "activity" "tools"; grid-template-columns: minmax(0, 1fr); gap: 12px; }
   .guide, .wallet-card { min-height: 0; }
   .payment-toast { inset: auto 16px max(16px, env(safe-area-inset-bottom)) 16px; }
 }
-@media (max-width: 430px) {
-  .wallet-actions > button { padding-inline: 11px; }
-  .activity-row { grid-template-columns: 30px minmax(0, 1fr) minmax(0, auto) 16px; }
-  .activity-row .activity-icon { width: 29px; height: 29px; }
+@media (max-width: 520px) {
+  .wallet-card, .activity, .dashboard-grid .guide { border-radius: 16px; }
+  .wallet-card { padding: 16px; }
+  .wallet-status { font-size: 12px; }
+  .balance { font-size: clamp(38px, 11vw, 50px); margin-block: 10px 12px; }
+  .balance small { font-size: .33em; }
+  .balance-details { min-width: 0; width: 100%; }
+  .balance-details summary { min-height: 44px; }
+  .balance-details summary > :first-child { margin-inline-end: auto; }
+  .balance-details dl div { gap: 8px; }
+  .wallet-actions {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(max-content, 1.4fr) minmax(0, 1fr);
+    gap: 6px;
+    margin-top: 12px;
+  }
+  .wallet-actions > button { padding-inline: 8px; font-size: 13px; white-space: nowrap; }
+  .activity { padding-block: 8px 10px; }
+  .activity-head h2, .dashboard-grid .guide h2 { font-size: 22px; }
+  .activity-head > a { display: inline-flex; align-items: center; min-height: 44px; }
+  #activity-pending { padding: 3px 6px; }
+  #activity-list { margin-top: 3px; }
+  .activity .empty { padding-top: 4px; }
+  .activity-row { grid-template-columns: 30px minmax(0, 1fr) minmax(0, auto) 10px; gap: 6px; }
+  .activity-row .activity-icon { width: 30px; height: 30px; }
+  .activity-label small { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
   .activity-row .activity-witness { font-size: 0; border: 0; padding: 0; }
   .activity-row .activity-witness::after { font-size: 18px; }
-  .balance-details { min-width: min(280px, 100%); }
 }
 @media (prefers-reduced-motion: reduce) {
   .payment-toast { animation: none; }
