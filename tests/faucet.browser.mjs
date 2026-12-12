@@ -48,6 +48,28 @@ function scriptFor(address) {
   return "5220" + bits.slice(0, 256).match(/.{8}/g).map(b => parseInt(b, 2).toString(16).padStart(2, "0")).join("");
 }
 
+async function assertOnScreen(locator, label) {
+  assert.equal(await locator.evaluate(element => {
+    const { top, right, bottom, left, width, height } = element.getBoundingClientRect();
+    const { height: viewportHeight, width: viewportWidth, offsetTop, offsetLeft } = visualViewport;
+    return height > 0 && width > 0 && top >= offsetTop && left >= offsetLeft &&
+      bottom <= offsetTop + viewportHeight && right <= offsetLeft + viewportWidth &&
+      [top + 2, top + height / 2, bottom - 2].every(y =>
+        element.contains(document.elementFromPoint(left + width / 2, y)));
+  }), true, label + " should be visible without scrolling");
+}
+
+async function simulateVisualViewport(page, geometry) {
+  await page.evaluate(geometry => {
+    for (const key of ["height", "offsetTop"]) {
+      if (geometry) Object.defineProperty(visualViewport, key, { configurable: true, value: geometry[key] });
+      else delete visualViewport[key];
+    }
+    visualViewport.dispatchEvent(new Event("resize"));
+    visualViewport.dispatchEvent(new Event("scroll"));
+  }, geometry);
+}
+
 function reply(method, params) {
   const [subject] = params;
   const funded = subject === fundedHash;
@@ -80,6 +102,9 @@ try {
   const pageErrors = [];
   const faucetRequests = [];
   const claims = [];
+  let faucetUnavailable = false;
+  let releaseInfo;
+  const firstFaucetInfo = new Promise(resolve => { releaseInfo = resolve; });
   let releaseClaim;
   const releaseFirstClaim = new Promise(resolve => { releaseClaim = resolve; });
   await page.context().route("https://faucet.shrincsnet.com/**", route => {
@@ -101,6 +126,8 @@ try {
     });
     if (params.name === "faucet_info") {
       assert.deepEqual(params.arguments, {});
+      await firstFaucetInfo;
+      if (faucetUnavailable) return route.fulfill({ status: 503, headers });
       return respond({ limits: faucetLimits, balance_sats: 200_000_000 });
     }
     assert.equal(params.name, "faucet_claim");
@@ -160,15 +187,70 @@ try {
   const claimAmount = faucetDialog.getByLabel("Amount in sats", { exact: true });
   const claimButton = faucetDialog.getByRole("button", { name: "Request test coins", exact: true });
   const closeDialog = page.getByRole("button", { name: "Close dialog", exact: true });
+  const presets = faucetDialog.locator(".faucet-presets button");
+  await page.setViewportSize({ width: 360, height: 464 });
   await openFaucet.click();
   await faucetLink.waitFor();
+  try {
+    assert.equal(await presets.count(), 4);
+    assert.equal(await presets.first().isDisabled(), true);
+    assert.equal(await claimAmount.isDisabled(), true);
+    assert.equal(await claimButton.isDisabled(), true);
+    await assertOnScreen(presets.first(), "Loading preset");
+    const presetBox = await presets.first().boundingBox();
+    await page.mouse.click(presetBox.x + presetBox.width / 2, presetBox.y + presetBox.height / 2);
+    assert.equal(await claimAmount.inputValue(), "");
+  } finally {
+    releaseInfo();
+  }
   assert.equal(await faucetAddress.textContent(), initialAddress);
   assert.equal(await faucetLink.getAttribute("href"), faucetUrl(initialAddress));
   assert.equal(await faucetLink.getAttribute("target"), "_blank");
   assert.equal(await faucetLink.getAttribute("rel"), "noopener noreferrer");
   await page.waitForFunction(value => document.querySelector("#wallet-dialog input[type=number]")?.value === value,
     String(faucetLimits.default_sats));
+  for (const [width, height] of [[360, 464], [320, 400], [390, 844]]) {
+    await page.setViewportSize({ width, height });
+    await page.evaluate(() => new Promise(requestAnimationFrame));
+    for (const control of [closeDialog, claimAmount, ...await presets.all(), claimButton, faucetLink]) {
+      await assertOnScreen(control, `Faucet control at ${width}×${height}`);
+    }
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), width);
+    if (shots) await page.screenshot({ path: join(shots, `canopy-faucet-${width}x${height}.png`) });
+  }
+  const addressDisclosure = faucetDialog.locator(".faucet-recipient > summary");
+  await addressDisclosure.click();
+  await assertOnScreen(faucetAddress, "Expanded receiving address");
+  assert.equal(await faucetAddress.textContent(), initialAddress);
+  await addressDisclosure.click();
+
+  await page.setViewportSize({ width: 360, height: 780 });
+  await claimAmount.focus();
+  await simulateVisualViewport(page, { height: 236, offsetTop: 36 });
+  await page.waitForFunction(() => {
+    const { top, bottom } = document.querySelector("#wallet-dialog").getBoundingClientRect();
+    return top >= 36 && bottom <= 272;
+  }, null, { timeout: 5000 });
+  assert.equal(await page.evaluate(() => innerHeight), 780);
+  assert.equal(await claimAmount.evaluate(input => input === document.activeElement), true);
+  await assertOnScreen(closeDialog, "Close with keyboard");
+  await assertOnScreen(claimAmount, "Amount with keyboard");
+  await assertOnScreen(claimButton, "Request with keyboard");
+  if (shots) await page.screenshot({ clip: { x: 0, y: 36, width: 360, height: 236 },
+    path: join(shots, "canopy-faucet-keyboard-360x236.png") });
+  await faucetLink.scrollIntoViewIfNeeded();
+  await assertOnScreen(faucetLink, "Faucet link after scrolling with keyboard");
+  await assertOnScreen(closeDialog, "Close after scrolling with keyboard");
+  await simulateVisualViewport(page, null);
+  await page.evaluate(() => new Promise(requestAnimationFrame));
+  await assertOnScreen(claimAmount, "Amount after keyboard dismissal");
+  await assertOnScreen(faucetLink, "Faucet link after keyboard dismissal");
+  assert.equal(await claimAmount.inputValue(), String(faucetLimits.default_sats));
+  await presets.nth(2).click();
+  assert.equal(await presets.nth(2).getAttribute("aria-pressed"), "true");
+  assert.equal(await claimAmount.inputValue(), String(amount));
   assert.deepEqual(claims, []);
+  await page.setViewportSize({ width: 1440, height: 900 });
   await claimAmount.fill(String(amount));
   try {
     const [request] = await Promise.all([
@@ -240,18 +322,24 @@ try {
   await closeDialog.click();
   await activity.getByRole("button", { name: /Received, \+50,000,000 sats, Confirmed, Inspect witness/ }).waitFor();
   assert.equal(await activity.locator("#activity-list li").count(), 1);
+  assert.equal(await toast.isVisible(), true);
   await openFaucet.click();
   await faucetLink.waitFor();
   assert.equal(await faucetAddress.textContent(), nextAddress);
   assert.equal(await faucetLink.getAttribute("href"), faucetUrl(nextAddress));
   if (shots) await page.screenshot({ path: join(shots, "canopy-faucet-link-desktop.png") });
+  await page.setViewportSize({ width: 360, height: 464 });
   await claimAmount.fill("250000");
   await claimButton.click();
-  await faucetDialog.getByRole("alert").getByText(/rate-limited/i).waitFor();
+  const rateLimit = faucetDialog.getByRole("alert").getByText(/rate-limited/i);
+  await rateLimit.waitFor();
+  await assertOnScreen(rateLimit, "Rate limit message");
   assert.deepEqual(claims[1], { address: nextAddress, sats: 250_000 });
   assert.equal(claims.length, 2);
   assert.equal(await faucetLink.getAttribute("href"), faucetUrl(nextAddress));
-  assert.equal(await faucetLink.isVisible(), true);
+  await faucetLink.scrollIntoViewIfNeeded();
+  await assertOnScreen(faucetLink, "Rate limit fallback");
+  await assertOnScreen(closeDialog, "Close after scrolling to rate limit fallback");
   await page.setViewportSize({ width: 360, height: 780 });
   assert.equal(await faucetLink.isVisible(), true);
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 360);
@@ -266,6 +354,19 @@ try {
   assert.equal(await faucetLink.getAttribute("href"), faucetUrl(nextAddress));
   assert.equal(claims.length, 2);
   await closeDialog.click();
+  faucetUnavailable = true;
+  await page.setViewportSize({ width: 320, height: 400 });
+  await openFaucet.click();
+  const unavailable = faucetDialog.getByRole("status");
+  await unavailable.getByText(/couldn’t reach the faucet/).waitFor();
+  await assertOnScreen(unavailable, "Unavailable faucet message");
+  await assertOnScreen(faucetLink, "Unavailable faucet fallback");
+  assert.equal(await faucetLink.getAttribute("href"), faucetUrl(nextAddress));
+  assert.equal(await claimButton.isVisible(), false);
+  assert.equal(claims.length, 2);
+  await page.keyboard.press("Escape");
+  assert.equal(await faucetDialog.isVisible(), false);
+  assert.equal(await openFaucet.evaluate(button => button === document.activeElement), true);
   evidence.closed = false;
   await page.getByRole("button", { name: "Settings" }).click();
   await page.getByRole("button", { name: "Close wallet" }).click();

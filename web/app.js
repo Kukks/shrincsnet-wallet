@@ -2,9 +2,10 @@ import * as wallet from './controller.js';
 import { qrSvg } from './qr.js';
 import { renderShowcase, clearShowcase } from './showcase.js';
 import { openSignedWitness } from './showcase.js';
-import { renderDashboard, resetDashboard } from './dashboard.js';
+import { renderDashboard, resetDashboard, placeToast } from './dashboard.js';
 import { renderCoinControl, resetCoinControl, coinSelection, coinPicker, clearCoinSelection } from './coins.js';
 import { getFaucetInfo, claimTestCoins } from './faucet.js';
+import './dialog-viewport.js';
 
 const byId = id => document.getElementById(id);
 const dialog = byId('wallet-dialog');
@@ -66,6 +67,7 @@ function actions(...items) {
 function modal(title, ...items) {
   byId('dialog-title').textContent = title;
   content.replaceChildren(...items);
+  content.scrollTop = 0;
   if (!dialog.open) dialog.showModal();
   else close.focus();
 }
@@ -134,6 +136,7 @@ async function task(node, action, working = 'Working…') {
       dialogError.textContent = errorMessage(error);
       dialogError.hidden = false;
       content.prepend(dialogError);
+      content.scrollTop = 0;
     } else notice(errorMessage(error), true);
   } finally {
     busy = false;
@@ -271,6 +274,12 @@ function faucetDialog() {
   const form = el('form');
   const address = el('div', '', 'address');
   address.id = 'faucet-address';
+  const recipient = el('details', '', 'faucet-recipient');
+  const recipientToggle = el('summary');
+  const addressPreview = el('code', '', 'faucet-address-preview');
+  addressPreview.setAttribute('aria-hidden', 'true');
+  recipientToggle.append(el('span', 'Receiving address'), addressPreview);
+  recipient.append(recipientToggle, address);
   const fallback = el('a', 'Open SHRINCSnet faucet', 'external');
   fallback.id = 'wallet-faucet';
   fallback.target = '_blank';
@@ -278,13 +287,20 @@ function faucetDialog() {
   const status = el('p', 'Checking faucet availability…', 'fine faucet-status');
   status.id = 'faucet-status';
   status.setAttribute('role', 'status');
+  const claimError = el('p', '', 'notice faucet-error');
+  claimError.hidden = true;
+  claimError.setAttribute('role', 'alert');
+  claimError.dataset.error = '';
   const options = el('fieldset', '', 'faucet-options');
   options.disabled = true;
   const amount = input('number', { required: true, inputMode: 'numeric', step: 1 });
+  amount.setAttribute('aria-describedby', status.id);
+  const amountField = field('Amount in sats', amount);
+  amountField.className = 'faucet-amount';
   const presetRow = el('div', '', 'faucet-presets');
   const presets = [1, 10, 50, 100].map(millions => {
     const value = millions * 1_000_000;
-    const pick = button(millions + 'M sats', () => {
+    const pick = button(millions + 'M', () => {
       amount.value = String(value);
       selectPreset();
     });
@@ -293,7 +309,7 @@ function faucetDialog() {
     return { value, pick };
   });
   amount.addEventListener('input', selectPreset);
-  options.append(field('Amount in sats', amount), presetRow);
+  options.append(amountField, presetRow);
   form.append(options);
   let current;
   let claiming = false;
@@ -307,6 +323,7 @@ function faucetDialog() {
     if (!form.isConnected || claiming) return;
     current = state?.address;
     address.textContent = current ?? 'No receive address available.';
+    addressPreview.textContent = current ? current.slice(0, 9) + '…' + current.slice(-6) : '';
     fallback.hidden = !current;
     if (current) fallback.href = wallet.faucetUrl(current);
     else fallback.removeAttribute('href');
@@ -320,18 +337,18 @@ function faucetDialog() {
   form.addEventListener('submit', event => {
     event.preventDefault();
     if (request.disabled) return;
-    content.querySelector('[role=alert]')?.remove();
+    claimError.hidden = true;
     task(request, async () => {
-      const requestedAddress = current;
-      if (!requestedAddress || requestedAddress !== state?.address)
-        throw new Error('Review your current receiving address before requesting test coins.');
-      const value = amount.valueAsNumber;
-      if (!Number.isSafeInteger(value) || value < limits.min || value > limits.max)
-        throw new Error('Enter an amount within the faucet limits.');
-      claiming = true;
-      options.disabled = true;
-      fallback.removeAttribute('href');
       try {
+        const requestedAddress = current;
+        if (!requestedAddress || requestedAddress !== state?.address)
+          throw new Error('Review your current receiving address before requesting test coins.');
+        const value = amount.valueAsNumber;
+        if (!Number.isSafeInteger(value) || value < limits.min || value > limits.max)
+          throw new Error('Enter an amount within the faucet limits.');
+        claiming = true;
+        options.disabled = true;
+        fallback.removeAttribute('href');
         const txid = await claimTestCoins(requestedAddress, value);
         const explorer = el('a', 'View transaction');
         explorer.href = wallet.explorerTx(txid);
@@ -341,14 +358,19 @@ function faucetDialog() {
         status.className = 'notice faucet-result';
         fallback.hidden = true;
         form.remove();
+        placeToast();
         wallet.watchAddress(requestedAddress);
+      } catch (error) {
+        claimError.textContent = errorMessage(error);
+        claimError.hidden = false;
+        claimError.scrollIntoView({ block: 'nearest' });
       } finally {
         claiming = false;
       }
     }, 'Requesting…').finally(showAddress);
   });
   const body = el('div', '', 'faucet-body');
-  body.append(el('p', 'Receiving address', 'fine faucet-label'), address, status, form, fallback);
+  body.append(form, claimError, status, recipient, fallback);
   modal('Get test coins', body);
   updateFaucet = showAddress;
   showAddress();
@@ -366,6 +388,7 @@ function faucetDialog() {
     if (!form.isConnected) return;
     form.hidden = true;
     status.textContent = 'Canopy couldn’t reach the faucet. Try opening the faucet page.';
+    placeToast();
   });
 }
 

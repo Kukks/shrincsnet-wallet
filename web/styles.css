@@ -8,6 +8,7 @@
   --line: #cfdfd5;
   --sun: #f7d282;
   --ring: #266e82;
+  --dialog-viewport-height: 100dvh;
   font-family: "Segoe UI", "Helvetica Neue", Arial, sans-serif;
   color: var(--ink);
   background: var(--canvas);
@@ -66,9 +67,41 @@ p { line-height: 1.55; }
 .outline { color: #f6fdf7; background: #103f3850; border-color: #a4c4ae; }
 .outline:hover { background: #285d52; }
 .link-button { background: none; color: var(--forest); padding: 0; text-align: left; text-decoration: underline; text-underline-offset: .2em; }
-dialog { width: min(500px, calc(100% - 28px)); max-height: calc(100dvh - 24px); margin: auto; color: var(--ink); background: var(--paper); border: 1px solid var(--line); padding: clamp(17px, 4vw, 27px); border-radius: 17px; overflow: auto; }
+:root:has(dialog[open]) { overflow: hidden; }
+dialog {
+  --dialog-padding: clamp(12px, min(4vw, var(--dialog-viewport-height) / 20), 27px);
+  --dialog-gap: clamp(4px, (var(--dialog-viewport-height) - 200px) / 10, 12px);
+  position: fixed;
+  top: var(--dialog-viewport-top, 0px);
+  bottom: calc(100% - var(--dialog-viewport-top, 0px) - var(--dialog-viewport-height));
+  left: var(--dialog-viewport-left, 0px);
+  right: calc(100% - var(--dialog-viewport-left, 0px) - var(--dialog-viewport-width, 100%));
+  width: 500px;
+  max-width: calc(var(--dialog-viewport-width, 100%) - 28px);
+  max-height: calc(var(--dialog-viewport-height) - 2 * var(--dialog-gap));
+  margin: auto;
+  color: var(--ink);
+  background: var(--paper);
+  border: 1px solid var(--line);
+  border-radius: 17px;
+  padding: 0;
+  overflow: hidden;
+}
+dialog[open] { display: flex; flex-direction: column; }
 dialog::backdrop { background: #0e332e82; }
 .modal-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 14px; }
+dialog[open] > .modal-head {
+  flex: none;
+  padding: var(--dialog-padding) var(--dialog-padding) 10px;
+  margin: 0;
+}
+.dialog-content {
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 4px var(--dialog-padding) var(--dialog-padding);
+  scroll-padding-block: 4px;
+}
 .modal-head h2 { margin: 0; }
 .close { background: var(--canvas); border-color: var(--line); min-width: 44px; padding: 4px; font-size: 24px; line-height: 1; color: var(--forest-dark); }
 form, .fields { display: grid; gap: 12px; }
@@ -113,6 +146,7 @@ details summary { color: var(--forest-dark); cursor: pointer; font-weight: 620; 
   #refresh:hover { background: #e8f1eb; }
   #refresh > span { display: none; }
   #session-reminder { margin-block-end: 0; }
+  dialog input:not([type=checkbox]), dialog textarea, dialog select { font-size: 16px; }
 }
 @media (max-width: 395px) {
   .setup-content .actions button { width: 100%; }

@@ -203,7 +203,9 @@ export function coinPicker(initial = coinSelection(), applied) {
   const automatic = button('Use automatic selection', () => apply(undefined));
   const confirm = button('', () => apply([...selected]), 'primary');
   actions.append(clear, automatic, confirm);
-  modal.append(header, plot, toggle, list, warning, actions);
+  const content = node('div', '', 'dialog-content');
+  content.append(plot, toggle, list, warning, actions);
+  modal.append(header, content);
 
   function draw(rebuild = true) {
     const {amount, missing, blocked} = breakdown(selected, pending.checked);

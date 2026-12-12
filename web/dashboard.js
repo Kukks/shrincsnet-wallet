@@ -105,21 +105,28 @@ function expireToast() {
   }, 9000);
 }
 
-function placeToast() {
-  if (toast.hidden) return;
-  const target = openedDialogs.at(-1) ?? document.body;
+export function placeToast() {
+  if (!lastPayment) return;
+  const activeDialog = openedDialogs.at(-1);
+  if (activeDialog?.querySelector('.faucet-body form:not([hidden])')) return;
+  const target = activeDialog ?? document.body;
   if (toast.parentElement !== target) {
     toast.hidePopover?.();
     target.append(toast);
   }
+  toast.hidden = false;
   if (toast.showPopover && !toast.matches(':popover-open')) toast.showPopover();
+  expireToast();
 }
 
 for (const dialog of document.querySelectorAll('dialog')) {
   new MutationObserver(() => {
     const index = openedDialogs.indexOf(dialog);
     if (index >= 0) openedDialogs.splice(index, 1);
-    if (dialog.open) openedDialogs.push(dialog);
+    if (dialog.open) {
+      openedDialogs.push(dialog);
+      if (!toast.hidden) hideToast();
+    }
     placeToast();
   }).observe(dialog, { attributes: true, attributeFilter: ['open'] });
 }
@@ -132,11 +139,9 @@ function showPayments(payments) {
   const amount = payments.reduce((sum, tx) => sum + tx.delta, 0);
   lastPayment = first.txid;
   toast.toggleAttribute('data-confirmed', confirmed);
-  toast.hidden = false;
-  placeToast();
   byId('payment-toast-title').textContent = title;
   byId('payment-toast-amount').textContent = '+' + sats(amount) + (confirmed ? '' : ' · Awaiting confirmation');
-  expireToast();
+  placeToast();
 }
 
 function checkPayments(snapshot) {
