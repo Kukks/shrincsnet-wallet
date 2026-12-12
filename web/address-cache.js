@@ -1,12 +1,12 @@
-const prefix = "shrincsnet-wallet/address-cache/v2/";
+const prefix = "shrincsnet-wallet/address-cache/";
 const encoder = new TextEncoder();
-const salt = encoder.encode("Canopy v2 address cache");
+const salts = Object.freeze({ v2: encoder.encode("Canopy v2 address cache"), v3: encoder.encode("Canopy v3 address cache") });
 const ivSize = 12;
 const gcmTagSize = 16;
 const maxAddresses = 500;
 
-function scope(recordId) {
-  return prefix + encodeURIComponent(recordId) + "/";
+function scope(recordId, profile) {
+  return prefix + profile + "/" + encodeURIComponent(recordId) + "/";
 }
 
 function decode(text, expectedSize) {
@@ -19,7 +19,7 @@ function encode(bytes) {
   return btoa(String.fromCharCode(...bytes));
 }
 
-async function deriveKey(words, walletId) {
+async function deriveKey(words, walletId, salt) {
   const normalized = words.normalize("NFKD").trim().toLowerCase().replace(/\s+/g, " ");
   const bytes = encoder.encode(normalized);
   try {
@@ -32,9 +32,10 @@ async function deriveKey(words, walletId) {
   }
 }
 
-export function createAddressCache(words, walletId, recordId) {
-  const namespace = scope(recordId);
-  let key = deriveKey(words, walletId).catch(() => undefined);
+export function createAddressCache(words, walletId, recordId, profile) {
+  if (!Object.hasOwn(salts, profile)) throw new Error("Unsupported address cache profile.");
+  const namespace = scope(recordId, profile);
+  let key = deriveKey(words, walletId, salts[profile]).catch(() => undefined);
   const entry = (branch, start, count) => {
     if ((branch !== 0 && branch !== 1) || !Number.isSafeInteger(start) || start < 0 ||
         !Number.isSafeInteger(count) || count < 1 || start + count > maxAddresses) return;
@@ -87,10 +88,10 @@ export function createAddressCache(words, walletId, recordId) {
 export function clearAddressCache(recordId) {
   if (!recordId) return;
   try {
-    const namespace = scope(recordId);
+    const namespaces = Object.keys(salts).map(profile => scope(recordId, profile));
     for (let i = localStorage.length - 1; i >= 0; i--) {
       const name = localStorage.key(i);
-      if (name?.startsWith(namespace)) localStorage.removeItem(name);
+      if (namespaces.some(namespace => name?.startsWith(namespace))) localStorage.removeItem(name);
     }
   } catch {
     // Retired vault IDs are never reused for saved address batches.

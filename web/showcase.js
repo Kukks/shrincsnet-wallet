@@ -13,6 +13,7 @@ const inspector = byId('canopy-inspector');
 const inspectorBody = byId('canopy-inspector-body');
 const inspectorTitle = byId('canopy-inspector-title');
 const hashPattern = /^[0-9a-f]{64}$/i;
+const hybridLeaf = 'Schnorr + SHRINCS';
 let addresses = [];
 let activity = new Map();
 let inspectedTxid;
@@ -70,17 +71,18 @@ function dataRow(label, hex, copy = true) {
   return row;
 }
 
-function opcodeToken(op, tag) {
+function opcodeToken(op, tag, showRole = false) {
   const item = node(tag, '', op.data === undefined ? 'canopy-op' : 'canopy-op canopy-push');
   item.append(node('code', op.name));
   if (op.data !== undefined) item.append(node('span', brief(op.data, 6, 4)));
+  if (showRole && op.role) item.append(node('span', op.role, 'canopy-op-role'));
   return item;
 }
 
-function opcodes(ops) {
+function opcodes(ops, showRoles = false) {
   const list = node('ol', '', 'canopy-opcodes');
   list.setAttribute('aria-label', 'Script opcodes in execution order');
-  for (const op of ops) list.append(opcodeToken(op, 'li'));
+  for (const op of ops) list.append(opcodeToken(op, 'li', showRoles));
   return list;
 }
 
@@ -102,21 +104,30 @@ function proofRow(label, hex) {
 }
 
 function leafView(leaf, id, tabId) {
-  const pq = leaf.name === 'SHRINCS';
+  const hybrid = leaf.name === hybridLeaf;
+  const pq = hybrid || leaf.name === 'SHRINCS';
   const branch = node('article', '', 'canopy-leaf ' + (pq ? 'canopy-leaf-pq' : 'canopy-leaf-schnorr'));
   branch.id = id;
   branch.tabIndex = 0;
   branch.setAttribute('role', 'tabpanel');
   branch.setAttribute('aria-labelledby', tabId);
   const header = node('div', '', 'canopy-leaf-heading');
-  header.append(node('h4', pq ? 'Stateless hash-based' : 'BIP340 Schnorr'),
+  header.append(node('h4', hybrid ? 'Both signatures required' : pq ? 'Stateless hash-based' : 'BIP340 Schnorr'),
     node('span', 'Leaf version 0x' + leaf.version.toString(16).padStart(2, '0')));
-  branch.append(header, opcodes(leaf.opcodes));
+  branch.append(header, opcodes(leaf.opcodes, hybrid));
   const evidence = detailBlock('Script and control proof', 'canopy-leaf-evidence');
-  const publicKey = leaf.opcodes.find(op => op.data?.length === (pq ? 96 : 64))?.data;
   evidence.append(proofRow('Leaf hash', leaf.hash));
-  if (publicKey) evidence.append(proofRow('Public key · ' + bytes(publicKey), publicKey));
-  if (pq && leaf.opcodes[0]?.data?.length === 64 && leaf.opcodes[1]?.name === 'OP_DROP') {
+  if (hybrid) {
+    for (const { role, data } of leaf.opcodes) {
+      if (data && (role === 'Schnorr public key' || role === 'SHRINCS public key')) {
+        evidence.append(proofRow(role + ' · ' + bytes(data), data));
+      }
+    }
+  } else {
+    const publicKey = leaf.opcodes.find(op => op.data?.length === (pq ? 96 : 64))?.data;
+    if (publicKey) evidence.append(proofRow('Public key · ' + bytes(publicKey), publicKey));
+  }
+  if (pq && !hybrid && leaf.opcodes[0]?.data?.length === 64 && leaf.opcodes[1]?.name === 'OP_DROP') {
     evidence.append(proofRow('Address tag · 32 B', leaf.opcodes[0].data));
     evidence.append(node('p', 'The 32-byte tag gives each address a distinct leaf when addresses share a SHRINCS key. OP_DROP removes the tag before checking the signature.', 'canopy-tag-explainer'));
   }
@@ -133,7 +144,8 @@ function paintBranches(graph, leaves) {
   branches.setAttribute('aria-label', 'Spend paths');
   const panels = node('div', '', 'canopy-leaf-panels');
   const choices = leaves.map(leaf => {
-    const pq = leaf.name === 'SHRINCS';
+    const hybrid = leaf.name === hybridLeaf;
+    const pq = hybrid || leaf.name === 'SHRINCS';
     const id = pq ? 'canopy-leaf-pq' : 'canopy-leaf-schnorr';
     const tab = control('', () => activate(leaf.name), 'canopy-branch ' + (pq ? 'canopy-branch-pq' : ''));
     tab.id = id + '-tab';
@@ -141,13 +153,13 @@ function paintBranches(graph, leaves) {
     tab.setAttribute('aria-label', leaf.name);
     tab.setAttribute('aria-controls', id);
     const caption = node('span', '', 'canopy-branch-caption');
-    const size = node('span', pq ? '5,777 B signature' : '64 B signature');
+    const size = node('span', hybrid ? '64 B + 5,777 B signatures' : pq ? '5,777 B signature' : '64 B signature');
     size.id = id + '-size';
     tab.setAttribute('aria-describedby', size.id);
     caption.append(node('strong', leaf.name), size);
     const preview = node('span', '', 'canopy-branch-opcodes');
     preview.setAttribute('aria-hidden', 'true');
-    for (const op of leaf.opcodes) preview.append(opcodeToken(op, 'span'));
+    for (const op of leaf.opcodes) preview.append(opcodeToken(op, 'span', hybrid));
     tab.append(caption, preview);
     const panel = leafView(leaf, id, tab.id);
     branches.append(tab);
@@ -210,10 +222,15 @@ function paintTree(row, tree) {
   commitment.append(dataRow('Witness v2 · ' + bytes(tree.scriptPubKey), tree.scriptPubKey));
   treeView.replaceChildren(header, browse, graph, commitment);
   if (tree.derivation) {
-    const { profile, schnorrPath, shrincsPath } = tree.derivation;
+    const { profile, schnorrPath, hybridSchnorrPath, shrincsPath } = tree.derivation;
     const derivation = detailBlock('Key derivation · ' + profile, 'canopy-commitment');
-    derivation.append(dataRow('Schnorr · BIP32', schnorrPath),
-      dataRow(profile === 'Canopy v2' ? 'SHRINCS · Hardened per address' : 'SHRINCS · Hash-only', shrincsPath));
+    if (hybridSchnorrPath) {
+      derivation.append(dataRow('Schnorr only · BIP32', schnorrPath), dataRow('Hybrid Schnorr · BIP32', hybridSchnorrPath),
+        dataRow('Hybrid SHRINCS · Hardened per address', shrincsPath));
+    } else {
+      derivation.append(dataRow('Schnorr · BIP32', schnorrPath),
+        dataRow(profile === 'Canopy v2' ? 'SHRINCS · Hardened per address' : 'SHRINCS · Hash-only', shrincsPath));
+    }
     treeView.append(derivation);
   }
 }
@@ -331,6 +348,16 @@ const pathNames = {
   'p2tr-script': 'Taproot script path',
   'p2tr-key': 'Taproot key path',
 };
+const hybridWitnessType = {
+  'SHRINCS signature': 'pq',
+  'Schnorr signature': 'schnorr',
+  Tapscript: 'script',
+  'Control block': 'proof',
+};
+
+function usesHybridWitness(input) {
+  return input.witnessRoles?.includes('SHRINCS signature') && input.witnessRoles.includes('Schnorr signature');
+}
 
 function fundingType(script = '') {
   if (/^5220[0-9a-f]{64}$/i.test(script)) return 'P2MR';
@@ -349,11 +376,13 @@ function p2wpkhItems(input) {
   return der && /^(?:0[23][0-9a-f]{64}|04[0-9a-f]{128})$/.test(publicKey);
 }
 
-function itemsFor(input) {
+function itemsFor(input, hybrid) {
   const end = input.witness.length - (input.annex !== undefined ? 1 : 0);
   const p2wpkh = p2wpkhItems(input);
   return input.witness.map((hex, index) => {
     const size = hex.length / 2;
+    const role = hybrid ? input.witnessRoles[index] : undefined;
+    if (role) return { label: role, type: hybridWitnessType[role] ?? 'aux', hex, size };
     if (p2wpkh) return {
       label: index === 0 ? 'ECDSA signature' : 'Public key', type: index === 0 ? 'schnorr' : 'aux', hex, size,
     };
@@ -378,9 +407,9 @@ function itemsFor(input) {
   });
 }
 
-function witnessStack(input) {
+function witnessStack(input, hybrid) {
   const section = node('section', '', 'canopy-witness-stack');
-  const items = itemsFor(input);
+  const items = itemsFor(input, hybrid);
   const total = items.reduce((sum, item) => sum + item.size, 0);
   const heading = node('div', '', 'canopy-stack-heading');
   heading.append(node('h4', 'Witness stack'), node('span', number.format(total) + ' payload bytes'));
@@ -413,7 +442,7 @@ function witnessStack(input) {
     const swatch = node('span', '', 'canopy-witness-' + item.type);
     summary.append(swatch, node('strong', item.label), node('span', bytes(item.hex)));
     details.append(dataRow(item.label, item.hex));
-    if (item.type === 'script') details.append(opcodes(input.leaf.opcodes));
+    if (item.type === 'script') details.append(opcodes(input.leaf.opcodes, hybrid));
     if (item.type === 'proof' && input.path === 'p2mr-script') {
       const root = input.prevoutScript.slice(4);
       const proof = node('div', '', 'canopy-proof-diagram');
@@ -457,14 +486,16 @@ function paintTransaction(tx, metadata) {
   inputs.append(node('h3', 'Inputs'));
   tx.inputDetails.forEach((input, index) => {
     const type = fundingType(input.prevoutScript);
-    const description = pathNames[input.path] ?? (type ? type + ' witness' : 'Witness items');
+    const hybrid = usesHybridWitness(input);
+    const description = hybrid && input.path === 'p2mr-script' ? 'P2MR · ' + hybridLeaf
+      : pathNames[input.path] ?? (type ? type + ' witness' : 'Witness items');
     const details = detailBlock('', 'canopy-input');
     const summary = details.firstElementChild;
     summary.append(node('strong', 'Input ' + index), node('span', description), node('code', brief(input.txid, 9, 6) + ':' + input.vout));
     if (index === 0) details.open = true;
     const fill = () => {
       if (!details.open || details.childElementCount > 1) return;
-      details.append(dataRow('Previous outpoint', input.txid + ':' + input.vout), witnessStack(input));
+      details.append(dataRow('Previous outpoint', input.txid + ':' + input.vout), witnessStack(input, hybrid));
       if (input.prevoutScript) details.append(dataRow('Funding output script', input.prevoutScript));
       if (input.scriptSig) details.append(dataRow('ScriptSig', input.scriptSig));
     };

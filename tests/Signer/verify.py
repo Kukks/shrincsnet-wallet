@@ -37,15 +37,13 @@ def compressed(secret):
 @lru_cache(maxsize=None)
 def shrincs_public(seed, path, branch, index, profile):
     node = mac(b"Bitcoin SHRINCS seed", seed)
-    shrincs_path = (*path, branch, 0) if profile == "v1" else (360, 1, 1850, branch, index)
+    shrincs_path = (*path, branch, 0) if profile == "v1" else (360, 1, path[-1], branch, index)
     for step in shrincs_path:
         node = mac(node[32:], b"\x00" + node[:32] + (step + hardened).to_bytes(4, "big"))
     key_seed = mac(b"Bitcoin SHRINCS keygen", node[:32])[:48]
     return shrincs_keygen(key_seed, b"\x00\x1f")[1]
 
-@lru_cache(maxsize=None)
-def derive_output(seed, profile, branch, index):
-    path = (1212433201, 1, 2 if profile == "v1" else 0, 1850)
+def schnorr_child(seed, path, branch, index):
     child = mac(b"Bitcoin seed", seed)
     for step in (*(hardened + x for x in path), branch, index):
         parent = child[:32]
@@ -56,32 +54,54 @@ def derive_output(seed, profile, branch, index):
         secret = (int.from_bytes(parent, "big") + tweak) % ORDER
         assert secret != 0
         child = secret.to_bytes(32, "big") + derive[32:]
+    return child
+
+@lru_cache(maxsize=None)
+def derive_output(seed, profile, branch, index):
+    purpose = 1851 if profile == "v3" else 1850
+    path = (1212433201, 1, 2 if profile == "v1" else 0, purpose)
+    child = schnorr_child(seed, path, branch, index)
     normal = b"\x20" + compressed(child[:32])[1:] + b"\xac"
-    tag = b"\x20" + sha256(child[32:]).digest() + b"\x75" if profile == "v1" else b""
-    pq = tag + b"\x30" + shrincs_public(seed, path, branch, 0 if profile == "v1" else index, profile) + b"\xd2"
+    prefix = b""
+    if profile == "v1":
+        prefix = b"\x20" + sha256(child[32:]).digest() + b"\x75"
+    if profile == "v3":
+        hybrid_path = (1212433201, 1, 1, purpose)
+        hybrid_child = schnorr_child(seed, hybrid_path, branch, index)
+        prefix = b"\x20" + compressed(hybrid_child[:32])[1:] + b"\xad"
+    pq = prefix + b"\x30" + shrincs_public(seed, path, branch, 0 if profile == "v1" else index, profile) + b"\xd2"
     leaf_hashes = [tagged(b"TapLeaf", bytes([0xc0, len(script)]) + script) for script in (normal, pq)]
     root = tagged(b"TapBranch", b"".join(sorted(leaf_hashes)))
-    account = "m/" + "/".join(f"{step}'" for step in path)
-    return {
+    def format_path(path):
+        return "m/" + "/".join(f"{step}'" for step in path)
+
+    account = format_path(path)
+    output = {
         "branch": branch,
         "index": index,
         "schnorrPath": f"{account}/{branch}/{index}",
-        "shrincsPath": f"{account}/{branch}'/0'" if profile == "v1" else f"m/360'/1'/1850'/{branch}'/{index}'",
+        "shrincsPath": f"{account}/{branch}'/0'" if profile == "v1" else f"m/360'/1'/{purpose}'/{branch}'/{index}'",
         "address": encode_segwit_address("tb", 2, root),
         "root": root.hex(),
         "schnorrScript": normal.hex(),
         "shrincsScript": pq.hex(),
     }
+    if profile == "v3":
+        output["hybridSchnorrPath"] = f"{format_path(hybrid_path)}/{branch}/{index}"
+    return output
 
 def verify_transaction(seed, profile, vector, coins):
     tx = decode(CTransaction, vector["transaction"])
     prevouts = [decode(CTxOut, item) for item in vector["prevouts"]]
-    pq = vector["mode"] == "shrincs"
+    hybrid = vector["mode"] == "hybrid"
+    pq = hybrid or vector["mode"] == "shrincs"
     assert len(prevouts) == len(tx.vin) == 3 and len(tx.vout) == 2
     assert sum(o.nValue for o in prevouts) - sum(o.nValue for o in tx.vout) == 2 * tx.get_vsize()
     assert bytes(tx.vout[1].scriptPubKey) == b"\x52\x20" + bytes.fromhex(derive_output(seed, profile, 1, 1)["root"])
     for i, prevout in enumerate(prevouts):
-        sig, script, control = tx.wit.vtxinwit[i].scriptWitness.stack
+        *signatures, script, control = tx.wit.vtxinwit[i].scriptWitness.stack
+        assert len(signatures) == (2 if hybrid else 1)
+        sig = signatures[0]
         outpoint = tx.vin[i].prevout
         coin = coins[(f"{outpoint.hash:064x}", outpoint.n)]
         expected = derive_output(seed, profile, coin["branch"], coin["index"])
@@ -92,31 +112,33 @@ def verify_transaction(seed, profile, vector, coins):
         leaf = tagged(b"TapLeaf", bytes([0xc0, len(script)]) + script)
         root = tagged(b"TapBranch", b"".join(sorted([leaf, control[1:]])))
         assert bytes(prevout.scriptPubKey) == b"\x52\x20" + root
+        tests = []
         if pq:
-            start = 35 if profile == "v1" else 1
+            start = 35 if hybrid or profile == "v1" else 1
             assert script[start - 1] == 48 and script[-1] == 0xd2 and len(script) == start + 49
             assert len(sig) == 5777 and sig[0] == 255
-            key = script[start:-1]
-            def verify(message):
-                return shrincs_verify(message, sig, b"bitcoin/tapscript", key)
-        else:
+            pq_key = script[start:-1]
+            tests.append((3, lambda message: shrincs_verify(message, sig, b"bitcoin/tapscript", pq_key)))
+        if hybrid:
+            assert script[0] == 32 and script[33] == 0xad and len(signatures[1]) == 64
+            tests.append((0, lambda message: verify_schnorr(script[1:33], signatures[1], message)))
+        elif not pq:
             assert len(script) == 34 and script[0] == 32 and script[-1] == 0xac
             assert len(sig) == 64
-            key = script[1:-1]
-            def verify(message):
-                return verify_schnorr(key, sig, message)
+            tests.append((0, lambda message: verify_schnorr(script[1:-1], sig, message)))
 
-        def digest(transaction, outputs):
+        def digest(transaction, outputs, key_version):
             return TaprootSignatureHash(transaction, outputs, 0, i, scriptpath=True,
-                                        leaf_script=script, leaf_ver=0xc0, key_version=3 if pq else 0, codeseparator_pos=0xffffffff)
+                                        leaf_script=script, leaf_ver=0xc0, key_version=key_version, codeseparator_pos=0xffffffff)
 
-        assert verify(digest(tx, prevouts))
         changed = copy.deepcopy(tx)
         changed.vout[0].nValue += 1
-        assert not verify(digest(changed, prevouts))
         changed_prevouts = copy.deepcopy(prevouts)
         changed_prevouts[(i + 1) % len(prevouts)].nValue += 1
-        assert not verify(digest(tx, changed_prevouts))
+        for key_version, verify in tests:
+            assert verify(digest(tx, prevouts, key_version))
+            assert not verify(digest(changed, prevouts, key_version))
+            assert not verify(digest(tx, changed_prevouts, key_version))
     print(f"Canopy {profile} {vector['mode']}: verified three input keys, proofs, signatures, change and exact fee. Rejected each amount mutation.")
 
     if len(sys.argv) > 3:
@@ -133,8 +155,12 @@ def verify_profile(seed, words, profile, fixture):
     assert recovery["profile"] == f"Canopy {profile}" and recovery["mnemonic"] == words
     for output in recovery["outputs"]:
         assert derive_output(seed, profile, output["branch"], output["index"]) == output
-    if profile == "v2":
-        keys = [output["shrincsScript"][2:-2] for output in recovery["outputs"]]
+    if profile in ("v2", "v3"):
+        keys = [output["shrincsScript"][-98:-2] for output in recovery["outputs"]]
+        assert len(set(keys)) == len(keys)
+    if profile == "v3":
+        keys = [output["schnorrScript"][2:66] for output in recovery["outputs"]]
+        keys += [output["shrincsScript"][2:66] for output in recovery["outputs"]]
         assert len(set(keys)) == len(keys)
 
     def address(branch, index):
@@ -145,19 +171,21 @@ def verify_profile(seed, words, profile, fixture):
     assert [address(1, index) for index in (0, 1)] == fixture["change"]
     print(f"Canopy {profile}: independently derived five outputs from the public recovery phrase.")
     coins = {(coin["txid"], coin["vout"]): coin for coin in fixture["coins"]}
+    assert [vector["mode"] for vector in fixture["vectors"]] == ["schnorr", "hybrid" if profile == "v3" else "shrincs"]
     for vector in fixture["vectors"]:
         verify_transaction(seed, profile, vector, coins)
 
 if not __debug__:
     raise RuntimeError("Run without -O so the verification assertions are enabled.")
 
-if sys.argv[2] == "--recovery-v2":
+if sys.argv[2] in ("--recovery-v2", "--recovery-v3"):
+    profile = sys.argv[2].removeprefix("--recovery-")
     words = "abandon " * 11 + "about"
     seed = pbkdf2_hmac("sha512", words.encode(), b"mnemonic", 2048)
     print(json.dumps({
-        "profile": "Canopy v2",
+        "profile": f"Canopy {profile}",
         "mnemonic": words,
-        "outputs": [derive_output(seed, "v2", branch, index)
+        "outputs": [derive_output(seed, profile, branch, index)
                     for branch, index in ((0, 0), (0, 10), (0, 11), (1, 0), (1, 1))],
     }, indent=2))
 else:
@@ -167,3 +195,5 @@ else:
     verify_profile(seed, words, "v1", fixture)
     if "perAddress" in fixture:
         verify_profile(seed, words, "v2", fixture["perAddress"])
+    if "hybrid" in fixture:
+        verify_profile(seed, words, "v3", fixture["hybrid"])

@@ -10,7 +10,8 @@ export const { explorerTx, faucetUrl } = net;
 
 export const walletProfiles = Object.freeze({
   v1: "Canopy v1 · Original wallet",
-  v2: "Canopy v2 · Per-address SHRINCS"
+  v2: "Canopy v2 · Per-address SHRINCS",
+  v3: "Canopy v3 · Schnorr + SHRINCS"
 });
 
 const GAP = 20;
@@ -98,15 +99,15 @@ function newSession(response, words, profile, fresh = false) {
   if (typeof words !== "string" || !words.length) throw new Error("The recovery phrase is empty.");
   readCursors(response.id);
   return {
-    id: response.id, profile, words, fresh, lastUsed: [-1, -1], reserved: new Set(),
+    id: response.id, profile, hd: profile !== "v1", words, fresh, lastUsed: [-1, -1], reserved: new Set(),
     addresses: [new Map(), new Map()], derivations: [new Map(), new Map()], rows: new Map(), dirty: new Map(), revision: 0
   };
 }
 
 function bindAddressCache(wallet) {
   wallet.cache?.close();
-  wallet.cache = wallet.profile === "v2" && savedVault?.id
-    ? createAddressCache(wallet.words, wallet.id, savedVault.id) : undefined;
+  wallet.cache = wallet.hd && savedVault?.id
+    ? createAddressCache(wallet.words, wallet.id, savedVault.id, wallet.profile) : undefined;
 }
 
 function displayPreview(snapshot, record) {
@@ -170,7 +171,7 @@ function lifecycle(operation) {
   return run;
 }
 
-async function open(op, getBackup, persist = false, onPreview) {
+async function open(op, getBackup, persist = false, onPreview, createProfile) {
   if (session || opening) throw new Error("Lock the current wallet first.");
   opening = true;
   const token = ++epoch;
@@ -181,7 +182,7 @@ async function open(op, getBackup, persist = false, onPreview) {
       const backup = getBackup ? await getBackup() : undefined;
       const preferred = backup?.record?.id ? localStorage.getItem(profileKey(backup.record.id)) : null;
       const recognized = preferred !== null && Object.hasOwn(walletProfiles, preferred);
-      const profile = recognized ? preferred : backup?.profile ?? "v2";
+      const profile = recognized ? preferred : backup?.profile ?? createProfile;
       const profileWarning = preferred !== null && !recognized
         ? "The last-viewed profile could not be read. Opened the saved profile instead." : undefined;
       if (token !== epoch) throw new Error("Wallet opening cancelled.");
@@ -245,8 +246,8 @@ export async function init(onPreview) {
   return { saved: savedVault?.mode ?? null };
 }
 
-export function create() {
-  return open("create", undefined, true);
+export async function create(profile = "v3") {
+  return open("create", undefined, true, undefined, profileName(profile));
 }
 
 export function restore(words, profile = "v1") {
@@ -333,7 +334,8 @@ export function switchProfile(profile, onPreview) {
       cache?.close();
       if (replaced && token === epoch) {
         try {
-          await invoke({ op: "restore", words: wallet.words, profile: wallet.profile });
+          const restored = await invoke({ op: "restore", words: wallet.words, profile: wallet.profile });
+          if (restored.id !== wallet.id || restored.profile !== wallet.profile) throw new Error("Could not reopen the previous wallet profile.");
         } catch {
           void lock().catch(() => {});
         }
@@ -375,13 +377,13 @@ export async function backup() {
 async function storedAddress(wallet, branch, index, run) {
   const addresses = wallet.addresses[branch];
   if (!addresses.has(index)) {
-    const batch = wallet.profile === "v2" ? HD_BATCH : BATCH;
+    const batch = wallet.hd ? HD_BATCH : BATCH;
     const start = index - index % batch;
     const pending = wallet.derivations[branch];
     let active = pending.get(start);
     if (!active || active.signal?.aborted) {
       const count = Math.min(batch, LIMIT - start);
-      const request = wallet.profile === "v2" ? fillAddressBatch(wallet, branch, start, count, run)
+      const request = wallet.hd ? fillAddressBatch(wallet, branch, start, count, run)
         : deriveAddresses(wallet, branch, start, count, { signal: run?.signal });
       active = { signal: run?.signal, request: request.finally(() => {
         if (pending.get(start) === active) pending.delete(start);
@@ -452,7 +454,7 @@ async function fillAddressBatch(wallet, branch, start, count, run) {
 
 export async function prepareFreshReceive() {
   const wallet = unlocked();
-  if (wallet.profile !== "v2" || !wallet.fresh) return;
+  if (!wallet.hd || !wallet.fresh) return;
   const index = cursor(wallet, 0);
   if (index > MAX_ISSUED) return;
   const address = await priorityReceive(wallet, index).address;
@@ -595,7 +597,7 @@ async function collect(wallet, rows, batch, run, onProgress) {
   current(wallet);
   run.signal.throwIfAborted();
   const missing = ({ branch, index }) => !wallet.addresses[branch].has(index);
-  const pending = wallet.profile === "v2" ? batch.filter(missing) : [];
+  const pending = wallet.hd ? batch.filter(missing) : [];
   const deriving = pending.length;
   if (deriving) onProgress?.({ scanned: run.scanned, deriving, derived: 0 });
   let derived = 0;
@@ -671,8 +673,8 @@ async function snapshotWallet(wallet, options) {
   });
   void run.ready.catch(() => {});
   try {
-    if (wallet.profile === "v2") {
-      run.pool = createDerivationPool({ words: wallet.words, id: wallet.id, invoke, signal: run.signal });
+    if (wallet.hd) {
+      run.pool = createDerivationPool({ words: wallet.words, id: wallet.id, profile: wallet.profile, invoke, signal: run.signal });
       const index = cursor(wallet, 0);
       if (initialCheck && index <= MAX_ISSUED) {
         run.first = watchFirstAddress(wallet, run, rows, priorityReceive(wallet, index), options);
@@ -760,7 +762,7 @@ async function finalizeSnapshot(wallet, rows, dirty, lastUsed, source, chain, ru
     if (tx) tx.outgoing = true;
   }
   wallet.activity = draft.activity;
-  const freshWallet = wallet.fresh && wallet.profile === "v2";
+  const freshWallet = wallet.fresh && wallet.hd;
   wallet.fresh = false;
   return {
     id: wallet.id, profile: wallet.profile, height, address, receiveIndex: index, changeIndex, freshWallet,
@@ -874,7 +876,7 @@ export async function watchDescriptors() {
   const wallet = unlocked();
   let receiveCount;
   let changeCount;
-  if (wallet.profile === "v2") {
+  if (wallet.hd) {
     const cursors = readCursors(wallet.id);
     const counts = cursors.map((position, branch) =>
       Math.min(LIMIT, Math.max(position + 1, wallet.lastUsed[branch] + 1 + GAP)));
@@ -887,7 +889,7 @@ export async function watchDescriptors() {
   if (typeof receiveDescriptor !== "string" || typeof changeDescriptor !== "string") {
     throw new Error("Cannot export the wallet descriptors.");
   }
-  if (wallet.profile === "v2") {
+  if (wallet.hd) {
     if (receiveDescriptor.split("\n").length !== receiveCount || changeDescriptor.split("\n").length !== changeCount) {
       throw new Error("The signer returned a different watch-only range.");
     }
@@ -901,7 +903,7 @@ export async function receiveAddress() {
   if (!wallet.fresh && !wallet.coins) throw new Error("Sync transaction history first to find a fresh receive address.");
   const index = cursor(wallet, 0);
   if (index > MAX_ISSUED) throw new Error("This wallet has no more receive addresses in its scan range.");
-  return wallet.fresh && wallet.profile === "v2" ? priorityReceive(wallet, index).address :
+  return wallet.fresh && wallet.hd ? priorityReceive(wallet, index).address :
     storedAddress(wallet, 0, index);
 }
 
@@ -1000,8 +1002,11 @@ export async function quote({ address, amount, rate, mode, includeUnconfirmed = 
   const wallet = unlocked();
   if (wallet.syncing || !wallet.coins) throw new Error("Wait for the wallet to finish syncing.");
   if (wallet.busy) throw new Error("Wait for the current payment action to finish.");
+  if (mode !== "schnorr" && mode !== (wallet.profile === "v3" ? "hybrid" : "shrincs")) {
+    throw new Error("Choose a spending mode supported by this wallet profile.");
+  }
   if (!Number.isSafeInteger(amount) || amount < 0 || !Number.isSafeInteger(rate) || rate < 1 || rate > 1000 ||
-      !["schnorr", "shrincs"].includes(mode) || typeof includeUnconfirmed !== "boolean" ||
+      typeof includeUnconfirmed !== "boolean" ||
       typeof address !== "string" || !address.startsWith("tb1")) {
     throw new Error("Enter a testnet address, amount in sats and fee rate from 1 to 1,000 sat/vB.");
   }

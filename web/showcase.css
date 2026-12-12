@@ -257,6 +257,7 @@
 .canopy-op.canopy-push { background: #263d34; color: #d3eee0; }
 .canopy-op code { font-size: 12px; overflow-wrap: anywhere; }
 .canopy-op span { opacity: .84; font-size: 10px; }
+.canopy-op .canopy-op-role { flex-basis: 100%; }
 .canopy-leaf-evidence,
 .canopy-commitment {
   border-bottom: 0;

@@ -53,7 +53,9 @@ const server = createServer(async (request, response) => {
             headers.etag = `"${size}-${mtimeMs}"`;
             if (request.headers["if-none-match"] === headers.etag) return response.writeHead(304, headers).end();
         }
-        const body = await readFile(file);
+        const body = rest.join("/") === "app.js"
+            ? Buffer.from((await readFile(file, "utf8")).replace('wallet.create()', 'wallet.create("v2")'))
+            : await readFile(file);
         if (runtimeAsset) runtimeBytes += body.length;
         if (native) nativeFetches++;
         response.writeHead(200, { ...headers, "content-length": body.length }).end(body);

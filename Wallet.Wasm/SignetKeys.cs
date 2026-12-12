@@ -12,16 +12,25 @@ internal sealed class SignetKeys : IDisposable
     internal const int WatchLimit = 500;
     internal const string LegacyProfile = "v1";
     internal const string PerAddressProfile = "v2";
+    internal const string HybridProfile = "v3";
     private const int CacheTagSize = 32;
     private static readonly uint[] LegacyAccountPath = [1212433201, 1, 2, 1850];
     private static readonly uint[] PerAddressAccountPath = [1212433201, 1, 0, 1850];
     private static readonly uint[] ShrincsAccountPath = [360, 1, 1850];
+    private static readonly uint[] NormalV3AccountPath = [1212433201, 1, 0, 1851];
+    private static readonly uint[] HybridSchnorrAccountPath = [1212433201, 1, 1, 1851];
+    private static readonly uint[] HybridShrincsAccountPath = [360, 1, 1851];
     private static readonly string LegacyAccountPathText = FormatPath(LegacyAccountPath);
     private static readonly string PerAddressAccountPathText = FormatPath(PerAddressAccountPath);
     private static readonly string ShrincsAccountPathText = FormatPath(ShrincsAccountPath);
+    private static readonly string NormalV3AccountPathText = FormatPath(NormalV3AccountPath);
+    private static readonly string HybridSchnorrAccountPathText = FormatPath(HybridSchnorrAccountPath);
+    private static readonly string HybridShrincsAccountPathText = FormatPath(HybridShrincsAccountPath);
     private readonly byte[] seed;
     private readonly ExtKey account;
+    private readonly ExtKey? hybridAccount;
     private readonly ExtPubKey[] branches;
+    private readonly ExtPubKey[]? hybridBranches;
     private readonly Dictionary<(uint Branch, uint Index), ShrincsPublicKey> pq = new();
 
     public SignetKeys(Mnemonic mnemonic, string profile = LegacyProfile)
@@ -30,28 +39,48 @@ internal sealed class SignetKeys : IDisposable
         {
             LegacyProfile => LegacyAccountPath,
             PerAddressProfile => PerAddressAccountPath,
+            HybridProfile => NormalV3AccountPath,
             _ => throw new WalletInputException("Choose a supported Canopy recovery profile.")
         };
         Profile = profile;
         seed = mnemonic.DeriveSeed();
+        try
+        {
+            account = DeriveAccount(path);
+            var accountPublic = account.Neuter();
+            branches = [accountPublic.Derive(0u), accountPublic.Derive(1u)];
+            if (IsHybrid)
+            {
+                hybridAccount = DeriveAccount(HybridSchnorrAccountPath);
+                var hybridPublic = hybridAccount.Neuter();
+                hybridBranches = [hybridPublic.Derive(0u), hybridPublic.Derive(1u)];
+            }
+            Id = Convert.ToHexStringLower(SHA256.HashData(accountPublic.ToBytes())[..16]);
+        }
+        catch
+        {
+            account?.PrivateKey.Dispose();
+            hybridAccount?.PrivateKey.Dispose();
+            CryptographicOperations.ZeroMemory(seed);
+            throw;
+        }
+    }
+
+    private ExtKey DeriveAccount(uint[] path)
+    {
         var key = ExtKey.CreateFromSeed(seed);
         try
         {
             foreach (uint index in path)
             {
-                var parent = key;
-                key = parent.Derive(index | 0x80000000u);
-                parent.PrivateKey.Dispose();
+                using var parent = key.PrivateKey;
+                key = key.Derive(index | 0x80000000u);
             }
-            account = key;
-            var accountPublic = key.Neuter();
-            branches = [accountPublic.Derive(0u), accountPublic.Derive(1u)];
-            Id = Convert.ToHexStringLower(SHA256.HashData(accountPublic.ToBytes())[..16]);
+            return key;
         }
         catch
         {
             key.PrivateKey.Dispose();
-            CryptographicOperations.ZeroMemory(seed);
             throw;
         }
     }
@@ -59,15 +88,21 @@ internal sealed class SignetKeys : IDisposable
     public string Id { get; }
     public string Profile { get; }
     internal bool IsLegacy => Profile == LegacyProfile;
+    internal bool IsHybrid => Profile == HybridProfile;
 
     private static string FormatPath(uint[] path) =>
         "m/" + string.Join("/", path.Select(step => step.ToString(CultureInfo.InvariantCulture) + "'"));
 
-    internal WalletDerivationView DescribePaths(uint branch, uint index) => IsLegacy
-        ? new("Canopy v1", FormattableString.Invariant($"{LegacyAccountPathText}/{branch}/{index}"),
-            FormattableString.Invariant($"{LegacyAccountPathText}/{branch}'/0'"))
-        : new("Canopy v2", FormattableString.Invariant($"{PerAddressAccountPathText}/{branch}/{index}"),
-            FormattableString.Invariant($"{ShrincsAccountPathText}/{branch}'/{index}'"));
+    internal WalletDerivationView DescribePaths(uint branch, uint index) => Profile switch
+    {
+        LegacyProfile => new("Canopy v1", FormattableString.Invariant($"{LegacyAccountPathText}/{branch}/{index}"),
+            FormattableString.Invariant($"{LegacyAccountPathText}/{branch}'/0'")),
+        HybridProfile => new("Canopy v3", FormattableString.Invariant($"{NormalV3AccountPathText}/{branch}/{index}"),
+            FormattableString.Invariant($"{HybridShrincsAccountPathText}/{branch}'/{index}'"),
+            FormattableString.Invariant($"{HybridSchnorrAccountPathText}/{branch}/{index}")),
+        _ => new("Canopy v2", FormattableString.Invariant($"{PerAddressAccountPathText}/{branch}/{index}"),
+            FormattableString.Invariant($"{ShrincsAccountPathText}/{branch}'/{index}'"))
+    };
 
     internal static void Validate(uint branch, uint index)
     {
@@ -78,7 +113,8 @@ internal sealed class SignetKeys : IDisposable
     public WalletOutput Output(uint branch, uint index)
     {
         Validate(branch, index);
-        return new WalletOutput(branches[branch].Derive(index), ShrincsPublic(branch, index), IsLegacy);
+        return new WalletOutput(branches[branch].Derive(index), ShrincsPublic(branch, index), IsLegacy,
+            hybridBranches?[branch].Derive(index).PubKey.TaprootInternalKey);
     }
 
     public string WatchDescriptor(uint branch, int count = 20)
@@ -162,7 +198,7 @@ internal sealed class SignetKeys : IDisposable
         Span<byte> key = stackalloc byte[32];
         try
         {
-            HMACSHA256.HashData(seed, "Canopy v2 SHRINCS address cache v1"u8, key);
+            HMACSHA256.HashData(seed, IsHybrid ? "Canopy v3 SHRINCS address cache v1"u8 : "Canopy v2 SHRINCS address cache v1"u8, key);
             using var mac = IncrementalHash.CreateHMAC(HashAlgorithmName.SHA256, key);
             mac.AppendData(header);
             mac.AppendData(data);
@@ -174,7 +210,12 @@ internal sealed class SignetKeys : IDisposable
         }
     }
 
-    public Key Schnorr(uint branch, uint index)
+    public Key Schnorr(uint branch, uint index) => DeriveSchnorr(account, branch, index);
+
+    public Key HybridSchnorr(uint branch, uint index) =>
+        DeriveSchnorr(hybridAccount ?? throw new InvalidOperationException("The wallet has no hybrid signing key."), branch, index);
+
+    private static Key DeriveSchnorr(ExtKey account, uint branch, uint index)
     {
         Validate(branch, index);
         var parent = account.Derive(branch);
@@ -192,7 +233,13 @@ internal sealed class SignetKeys : IDisposable
         try
         {
             HMACSHA512.HashData("Bitcoin SHRINCS seed"u8, seed, node);
-            foreach (uint step in IsLegacy ? LegacyAccountPath : ShrincsAccountPath)
+            uint[] path = Profile switch
+            {
+                LegacyProfile => LegacyAccountPath,
+                HybridProfile => HybridShrincsAccountPath,
+                _ => ShrincsAccountPath
+            };
+            foreach (uint step in path)
                 DeriveHardened(step, node, input, output);
             DeriveHardened(branch, node, input, output);
             DeriveHardened(IsLegacy ? 0 : index, node, input, output);
@@ -218,6 +265,7 @@ internal sealed class SignetKeys : IDisposable
     public void Dispose()
     {
         account.PrivateKey.Dispose();
+        hybridAccount?.PrivateKey.Dispose();
         CryptographicOperations.ZeroMemory(seed);
     }
 }
@@ -227,12 +275,16 @@ internal sealed class WalletOutput
     private readonly P2MRSpendInfo spendInfo;
     private readonly TapScript normalLeaf, pqLeaf;
 
-    public WalletOutput(ExtPubKey child, ShrincsPublicKey pq, bool tagged)
+    public WalletOutput(ExtPubKey child, ShrincsPublicKey pq, bool tagged, TaprootInternalPubKey? hybridSchnorrKey)
     {
         SchnorrKey = child.PubKey.TaprootInternalKey;
+        HybridSchnorrKey = hybridSchnorrKey;
         ShrincsKey = pq;
         normalLeaf = new TapScript(new Script([32, .. SchnorrKey.ToBytes(), (byte)OpcodeType.OP_CHECKSIG]), TapLeafVersion.C0);
-        byte[] pqScript = tagged
+        byte[] pqScript = hybridSchnorrKey is not null
+            ? [32, .. hybridSchnorrKey.ToBytes(), (byte)OpcodeType.OP_CHECKSIGVERIFY,
+                ShrincsPublicKey.Size, .. pq.ToBytes(), (byte)OpcodeType.OP_CHECKSHRINCS]
+            : tagged
             ? [32, .. SHA256.HashData(child.ChainCode), (byte)OpcodeType.OP_DROP,
                 ShrincsPublicKey.Size, .. pq.ToBytes(), (byte)OpcodeType.OP_CHECKSHRINCS]
             : [ShrincsPublicKey.Size, .. pq.ToBytes(), (byte)OpcodeType.OP_CHECKSHRINCS];
@@ -241,6 +293,7 @@ internal sealed class WalletOutput
     }
 
     public TaprootInternalPubKey SchnorrKey { get; }
+    public TaprootInternalPubKey? HybridSchnorrKey { get; }
     public ShrincsPublicKey ShrincsKey { get; }
     public Script ScriptPubKey => spendInfo.ScriptPubKey;
     public string Address => spendInfo.GetAddress(Bitcoin.Instance.Shrincsnet).ToString();
@@ -248,8 +301,8 @@ internal sealed class WalletOutput
     internal string WatchDescriptor()
     {
         string schnorr = Convert.ToHexStringLower(SchnorrKey.ToBytes());
-        string shrincs = Convert.ToHexStringLower(ShrincsKey.ToBytes());
-        return HashcoverDescriptor.Parse($"mr({{pk({schnorr}),shrincs({shrincs})}})", Bitcoin.Instance.Shrincsnet,
+        string pq = HybridSchnorrKey is null ? $"shrincs({WalletInspection.Hex(ShrincsKey.ToBytes())})" : $"raw({pqLeaf.Script.ToHex()})";
+        return HashcoverDescriptor.Parse($"mr({{pk({schnorr}),{pq}}})", Bitcoin.Instance.Shrincsnet,
             requireChecksum: false).ToString();
     }
 
@@ -257,15 +310,15 @@ internal sealed class WalletOutput
         new(true, Address: Address, Branch: branch, Index: index, Root: WalletInspection.Hex(spendInfo.MerkleRoot.ToBytes()),
             ScriptPubKey: ScriptPubKey.ToHex(), Leaves:
             [
-                WalletInspection.DescribeLeaf(normalLeaf, spendInfo.GetControlBlock(normalLeaf).ToBytes(), "Schnorr"),
-                WalletInspection.DescribeLeaf(pqLeaf, spendInfo.GetControlBlock(pqLeaf).ToBytes(), "SHRINCS")
+                WalletInspection.DescribeLeaf(normalLeaf, spendInfo.GetControlBlock(normalLeaf).ToBytes()),
+                WalletInspection.DescribeLeaf(pqLeaf, spendInfo.GetControlBlock(pqLeaf).ToBytes())
             ], Derivation: derivation);
 
-    public HashcoverSpendPath GetSpendPath(bool usePq)
+    public HashcoverSpendPath GetSpendPath(WalletSpendMode mode)
     {
-        TapScript leaf = usePq ? pqLeaf : normalLeaf;
+        TapScript leaf = mode == WalletSpendMode.Schnorr ? normalLeaf : pqLeaf;
         return HashcoverSpendPath.FromP2MR(leaf, spendInfo.GetControlBlock(leaf));
     }
 }
 
-internal sealed record WalletDerivationView(string Profile, string SchnorrPath, string ShrincsPath);
+internal sealed record WalletDerivationView(string Profile, string SchnorrPath, string ShrincsPath, string? HybridSchnorrPath = null);

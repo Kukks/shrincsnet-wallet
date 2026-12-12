@@ -3,7 +3,7 @@ import { dotnet } from "./_framework/dotnet.js";
 let startup;
 const deriveOnly = new URL(self.location.href).searchParams.get("derive") === "1";
 let restoring = false;
-let restored = false;
+let restored;
 
 async function fetchNativeAsset(url, integrity) {
     const response = await fetch(url, { cache: "no-cache", integrity });
@@ -38,12 +38,13 @@ async function start({ shareAsset, asset }) {
     return exports.Wallet.Wasm.EntryPoint;
 }
 
-self.addEventListener("message", async ({ data: { id, request, shareAsset, asset } }) => {
+self.addEventListener("message", async ({ data: { id, request, shareAsset, asset, walletId, profile } }) => {
     if (deriveOnly) {
-        if (request?.op === "restore" && request.profile === "v2" && !restoring) {
+        if (request?.op === "restore" && !restoring && request.profile === profile &&
+            (profile === "v2" || profile === "v3") && typeof walletId === "string" && /^[a-f0-9]{32}$/.test(walletId)) {
             restoring = true;
-        } else if (request?.op !== "addresses" || !restored) {
-            self.postMessage({ id, result: { ok: false, error: "The derivation engine only opens Canopy v2 and derives addresses." } });
+        } else if (request?.op !== "addresses" || !restored || restored.id !== walletId || restored.profile !== profile) {
+            self.postMessage({ id, result: { ok: false, error: "The derivation engine only restores Canopy v2 or v3 and derives addresses for that wallet." } });
             return;
         }
     }
@@ -57,7 +58,13 @@ self.addEventListener("message", async ({ data: { id, request, shareAsset, asset
 
     try {
         let result = JSON.parse(entry.Invoke(JSON.stringify(request)));
-        if (deriveOnly && request.op === "restore") restored = result.ok === true && result.profile === "v2";
+        if (deriveOnly && request.op === "restore" && result.ok === true) {
+            if (result.id === walletId && result.profile === profile) {
+                restored = { id: walletId, profile };
+            } else {
+                result = { ok: false, error: "The derivation engine opened a different wallet." };
+            }
+        }
         if (deriveOnly && request.op === "addresses" && result.ok) result = { ok: true, cache: result.cache };
         self.postMessage({ id, result });
     } catch {

@@ -3,7 +3,8 @@ import { derivationWorkerCount, getDerivationAsset } from "./engine.js";
 const STARTUP_TIMEOUT = 6_000;
 const DERIVATION_TIMEOUT = 8_000;
 
-export function createDerivationPool({ words, id, invoke, signal, getAsset = getDerivationAsset }) {
+export function createDerivationPool({ words, id, profile, invoke, signal, getAsset = getDerivationAsset }) {
+  if (profile !== "v2" && profile !== "v3") throw new Error("Unsupported derivation profile.");
   let capacity = derivationWorkerCount();
   let closed = false;
   let primaryBusy = false;
@@ -49,7 +50,7 @@ export function createDerivationPool({ words, id, invoke, signal, getAsset = get
   function post(lane, request, timeout, asset) {
     lane.timer = setTimeout(() => failed(lane), timeout);
     try {
-      lane.worker.postMessage({ id: ++lane.sequence, request, asset });
+      lane.worker.postMessage({ id: ++lane.sequence, walletId: id, profile, request, asset });
     } catch {
       failed(lane);
     }
@@ -71,7 +72,7 @@ export function createDerivationPool({ words, id, invoke, signal, getAsset = get
       const { result } = data;
       if (result?.ok !== true) return failed(lane);
       if (!lane.ready) {
-        if (result.profile !== "v2" || result.id !== id) return failed(lane);
+        if (result.profile !== profile || result.id !== id) return failed(lane);
         lane.ready = true;
       } else {
         if (!lane.job) return;
@@ -83,7 +84,7 @@ export function createDerivationPool({ words, id, invoke, signal, getAsset = get
       clearTimeout(lane.timer);
       pump();
     });
-    post(lane, { op: "restore", words, profile: "v2" }, STARTUP_TIMEOUT, asset);
+    post(lane, { op: "restore", words, profile }, STARTUP_TIMEOUT, asset);
   }
 
   function pump() {

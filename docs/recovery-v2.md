@@ -2,7 +2,7 @@
 
 Back up the 12 English BIP39 recovery words and the profile name **Canopy v2**. This profile uses an empty BIP39 passphrase. A password set in Canopy protects the local browser vault and plays no role in key derivation.
 
-Choose **Canopy v2** when restoring these addresses. The same words can also open a separate [Canopy v1 wallet](recovery-v1.md) with its own addresses and balance. Select v1 to recover outputs created using the original wallet. In Settings, **Open per-address wallet** and **Open original wallet** switch between the profiles. Changing profiles leaves the existing outputs at their original addresses.
+Choose **Canopy v2 · Per-address SHRINCS** when restoring these addresses. The same words can also open a separate [Canopy v1 wallet](recovery-v1.md) or [Canopy v3 wallet](recovery-v3.md), each with its own addresses and balance. In Settings, choose **Open per-address wallet** to return to v2. Existing outputs stay at their original addresses.
 
 ## Address keys
 

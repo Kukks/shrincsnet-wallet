@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 
 const source = await readFile(new URL("../web/address-cache.js", import.meta.url), "utf8");
-const { createAddressCache, clearAddressCache } = await import("data:text/javascript;charset=utf-8," + encodeURIComponent(source));
+const { createAddressCache: createCache, clearAddressCache } = await import("data:text/javascript;charset=utf-8," + encodeURIComponent(source));
+const createAddressCache = (words, walletId, recordId) => createCache(words, walletId, recordId, "v2");
 const words = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
 const otherWords = "zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo wrong";
 const walletId = "test-wallet";
@@ -66,6 +67,22 @@ test("wrong key, wrong scope, malformed or moved data are cache misses", async (
   clearAddressCache(recordId);
   assert.equal(entries.size, 1);
   clearAddressCache("another-record");
+  assert.equal(entries.size, 0);
+});
+
+test("v3 and v2 caches cannot reuse one another's ciphertext even with the same wallet ID", async () => {
+  const v2 = createAddressCache(words, walletId, recordId);
+  const v3 = createCache(words, walletId, recordId, "v3");
+  await v2.write(0, 0, 4, batch);
+  assert.equal(await v3.read(0, 0, 4), undefined);
+  const [v2Name, v2Entry] = [...entries.entries()][0];
+  const v3Name = v2Name.replace("/v2/", "/v3/");
+  entries.set(v3Name, v2Entry);
+  assert.equal(await v3.read(0, 0, 4), undefined);
+  await v3.write(0, 0, 4, batch);
+  assert.equal(await v3.read(0, 0, 4), batch);
+  assert.equal(entries.get(v2Name), v2Entry);
+  clearAddressCache(recordId);
   assert.equal(entries.size, 0);
 });
 

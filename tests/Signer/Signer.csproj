@@ -9,6 +9,7 @@
   <ItemGroup>
     <EmbeddedResource Include="recovery-v1.json" LogicalName="Canopy.Recovery.v1.json" />
     <EmbeddedResource Include="recovery-v2.json" LogicalName="Canopy.Recovery.v2.json" />
+    <EmbeddedResource Include="recovery-v3.json" LogicalName="Canopy.Recovery.v3.json" />
     <Compile Include="../../Wallet.Wasm/WalletApi.cs" />
     <Compile Include="../../Wallet.Wasm/SignetKeys.cs" />
     <Compile Include="../../Wallet.Wasm/WalletInspection.cs" />

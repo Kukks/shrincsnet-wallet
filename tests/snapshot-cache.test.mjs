@@ -201,12 +201,15 @@ test("only the latest write can win even if older encryption finishes last", asy
   assert.equal((await cache.read()).spendable, 900);
 });
 
-test("clearing a record clears both profiles and invalidates pending writes across reopen", async () => {
+test("clearing a record clears every profile and invalidates pending writes across reopen", async () => {
   const cache = createSnapshotCache(words, "v2", record);
   const original = createSnapshotCache(words, "v1", record);
+  const hybrid = createSnapshotCache(words, "v3", record);
   const separate = createSnapshotCache(words, "v2", otherRecord);
-  await Promise.all([cache.write(snapshot()), original.write(snapshot(111, "v1", otherId)), separate.write(snapshot(222))]);
-  assert.equal(entries.size, 3);
+  await Promise.all([cache.write(snapshot()), original.write(snapshot(111, "v1", otherId)), separate.write(snapshot(222)),
+    hybrid.write(snapshot(333, "v3", otherId))]);
+  assert.equal(entries.size, 4);
+  assert.equal((await hybrid.read()).spendable, 333);
   const gate = pauseNextEncryption();
   const old = cache.write(snapshot(700));
   await gate.entered;
@@ -215,6 +218,7 @@ test("clearing a record clears both profiles and invalidates pending writes acro
     assert.equal(entries.size, 1);
     assert.equal(await original.read(), undefined);
     assert.equal(await cache.read(), undefined);
+    assert.equal(await hybrid.read(), undefined);
     const reopened = createSnapshotCache(words, "v2", record);
     await reopened.write(snapshot(123));
     cache.close();

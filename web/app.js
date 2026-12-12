@@ -12,6 +12,7 @@ const dialog = byId('wallet-dialog');
 const content = byId('dialog-content');
 const close = dialog.querySelector('.close');
 const sats = value => new Intl.NumberFormat().format(value);
+const profileActions = { v3: 'Open hybrid wallet', v2: 'Open per-address wallet', v1: 'Open original wallet' };
 let saved = null;
 let unlocked = false;
 let profile;
@@ -121,6 +122,8 @@ function showDashboard(active) {
   byId('welcome').hidden = true;
   byId('dashboard').hidden = false;
   byId('wallet-profile').textContent = wallet.walletProfiles[profile];
+  byId('canopy-tree-description').textContent = profile === 'v3'
+    ? 'Spend with Schnorr alone or with both Schnorr and SHRINCS.' : 'Hashcover · Either leaf can spend this output.';
   byId('session-reminder').hidden = saved;
   byId('open-settings').hidden = false;
 }
@@ -242,7 +245,7 @@ function restoreDialog() {
   const words = document.createElement('textarea');
   Object.assign(words, {required: true, autocomplete: 'off', spellcheck: false, autocapitalize: 'none', rows: 4});
   const profile = document.createElement('select');
-  for (const version of ['v2', 'v1']) profile.add(new Option(wallet.walletProfiles[version], version));
+  for (const version of Object.keys(profileActions)) profile.add(new Option(wallet.walletProfiles[version], version));
   const hint = el('p', 'Choose the profile from your backup. Backups made before Canopy v2 use the original wallet.', 'fine');
   hint.id = 'restore-profile-hint';
   profile.setAttribute('aria-describedby', hint.id);
@@ -677,6 +680,7 @@ function receiveDialog() {
 
 function sendDialog(initial = {}) {
   const form = el('form');
+  const hybrid = profile === 'v3';
   const defaultSelection = coinSelection();
   let selectedOutpoints = Object.hasOwn(initial, 'selectedOutpoints') ? initial.selectedOutpoints : defaultSelection.selectedOutpoints;
   const destination = input('text', {required: true, value: initial.address ?? '', placeholder: 'tb1…', autocomplete: 'off', spellcheck: false, autocapitalize: 'none'});
@@ -692,9 +696,9 @@ function sendDialog(initial = {}) {
   pendingField.className = 'check';
   pendingField.hidden = !state?.mempoolSpendable;
   const mode = document.createElement('select');
-  mode.add(new Option('Schnorr', 'schnorr'));
-  mode.add(new Option('SHRINCS (larger signature)', 'shrincs'));
-  mode.value = initial.mode ?? 'schnorr';
+  mode.add(new Option(hybrid ? 'Schnorr only' : 'Schnorr', 'schnorr'));
+  mode.add(hybrid ? new Option('Schnorr + SHRINCS', 'hybrid') : new Option('SHRINCS (larger signature)', 'shrincs'));
+  mode.value = initial.mode ?? (hybrid ? 'hybrid' : 'schnorr');
   const selectionField = el('div', '', 'coin-send-field');
   const selectionLabel = el('span');
   const choose = button('Choose outputs', () => coinPicker({
@@ -727,7 +731,10 @@ function sendDialog(initial = {}) {
       mode: mode.value, includeUnconfirmed: pending.checked, selectedOutpoints };
     reviewDialog(values, await wallet.quote(values));
   }, 'Estimating fees…');
-  modal('Send test coins', el('p', 'Either signature can spend this input. SHRINCS signatures take more space and cost more in fees.', 'fine'), form);
+  const signingHint = hybrid
+    ? 'The Schnorr path uses one signature. The hybrid path requires a separate Schnorr signature plus SHRINCS, so it costs more in fees.'
+    : 'Either signature can spend this input. SHRINCS signatures take more space and cost more in fees.';
+  modal('Send test coins', el('p', signingHint, 'fine'), form);
   showPaymentReadiness(form, review);
   const updateReadiness = updatePaymentControls;
   updatePaymentControls = () => {
@@ -739,11 +746,13 @@ function sendDialog(initial = {}) {
 
 function reviewDialog(values, quote) {
   const details = el('dl', '', 'review');
+  const signing = profile === 'v3' ? ['Signing path', values.mode === 'hybrid' ? 'Schnorr + SHRINCS' : 'Schnorr only']
+    : ['Signature', values.mode === 'shrincs' ? 'SHRINCS' : 'Schnorr'];
   for (const [label, value] of [
     ['Payment', `${sats(quote.amount)} sats`], ['Fee', `${sats(quote.fee)} sats`],
     ['Inputs value', `${sats(quote.total)} sats`], ['Change', `${sats(quote.change)} sats`],
     ['Transaction size', `${sats(quote.vsize)} vB`], ['Inputs', sats(quote.inputs)],
-    ['Signature', values.mode === 'shrincs' ? 'SHRINCS' : 'Schnorr']
+    signing
   ]) {
     const row = el('div');
     row.append(el('dt', label), el('dd', value));
@@ -765,8 +774,9 @@ function reviewDialog(values, quote) {
   }, 'Checking funding…'));
   const loadSigned = button('Import signed PSBT', () => importPsbtDialog(values, quote));
   psbtTools.append(el('summary', 'Partially signed transaction (PSBT)'),
-    el('p', 'Only a signed PSBT that matches this reviewed payment and spending path can be imported. Exported files contain transaction and address information.', 'fine'),
-    actions(exportDraft, loadSigned));
+    el('p', 'Only a signed PSBT that matches this reviewed payment and spending path can be imported. Exported files contain transaction and address information.', 'fine'));
+  if (values.mode === 'hybrid') psbtTools.append(el('p', 'Each input requires both a Schnorr and a SHRINCS signature.', 'fine'));
+  psbtTools.append(actions(exportDraft, loadSigned));
   const inputs = el('details', '', 'coin-review-ids');
   inputs.append(el('summary', (values.selectedOutpoints ? 'Manually selected' : 'Automatically selected') +
     ' inputs (' + quote.selected.length + ')'));
@@ -826,7 +836,12 @@ function signedDialog(signed, values, quote) {
   id.setAttribute('aria-label', 'Signed transaction ID');
   body.append(
     el('p', 'Broadcast to SHRINCSnet or download the signed transaction hex.'),
-    el('p', 'Payment ' + sats(quote.amount) + ' sats. Total debit ' + sats(quote.amount + quote.fee) + ' sats.'),
+    el('p', 'Payment ' + sats(quote.amount) + ' sats. Total debit ' + sats(quote.amount + quote.fee) + ' sats.')
+  );
+  if (profile === 'v3') {
+    body.append(el('p', values.mode === 'hybrid' ? 'Signed via the Schnorr + SHRINCS path.' : 'Signed via the Schnorr-only path.', 'fine'));
+  }
+  body.append(
     el('div', values.address, 'address'),
     id,
     actions(upload, exportHex, exportPsbt, inspect)
@@ -854,19 +869,24 @@ function settingsDialog() {
       lockedView();
     }));
     const watch = button('Export watch-only descriptors', () => task(watch, async () => {
-      if (profile === 'v2' && !verified()) throw new Error('Wait for address discovery to finish before exporting the watched range.');
+      const perAddress = profile !== 'v1';
+      if (perAddress && !verified()) throw new Error('Wait for address discovery to finish before exporting the watched range.');
       const descriptors = await wallet.watchDescriptors();
+      const filename = profile === 'v3' ? 'canopy-v3-watch-only.txt' : 'canopy-watch-only.txt';
       const save = button('Download descriptors', () => {
-        downloadText(descriptors.receiveDescriptor + '\n' + descriptors.changeDescriptor, 'canopy-watch-only.txt');
+        downloadText(descriptors.receiveDescriptor + '\n' + descriptors.changeDescriptor, filename);
       }, 'primary');
-      const description = profile === 'v2'
+      const description = perAddress
         ? `The file contains ${sats(descriptors.receiveCount)} receive and ${sats(descriptors.changeCount)} change descriptors, in that order. Each covers one address. Export again for later addresses.`
         : 'The first line covers receive addresses. The second covers change. Compatible software can derive addresses using these public descriptors.';
-      modal('Watch-only descriptors', el('p', description), el('p', 'Share the file only with wallets you trust.', 'fine'), save);
+      const compatibility = profile === 'v3' ? 'Import with software that supports Canopy v3 hybrid descriptors. ' : '';
+      modal('Watch-only descriptors', el('p', description), el('p', compatibility + 'Share the file only with wallets you trust.', 'fine'), save);
     }));
     rows.push(backup, watch);
     if (saved !== 'password') rows.push(button('Set wallet password', saveDialog));
-    rows.push(button(profile === 'v1' ? 'Open per-address wallet' : 'Open original wallet', () => switchProfileDialog(profile)));
+    for (const [target, label] of Object.entries(profileActions)) {
+      if (target !== profile) rows.push(button(label, () => switchProfileDialog(target)));
+    }
     rows.push(lock);
   }
   const reset = button('Remove wallet from browser', () => {
@@ -890,8 +910,7 @@ function settingsDialog() {
   modal('Wallet settings', ...heading, el('p', storageInfo, 'fine'), actions(...rows));
 }
 
-function switchProfileDialog(currentProfile) {
-  const target = currentProfile === 'v1' ? 'v2' : 'v1';
+function switchProfileDialog(target) {
   const title = 'Open Canopy ' + target;
   const open = button(title, () => task(open, async release => {
     let attempt = ++generation;
@@ -928,7 +947,7 @@ function switchProfileDialog(currentProfile) {
     if (attempt === generation) dashboard();
   }, 'Opening wallet…'), 'primary');
   modal('Switch wallet profile', el('p', wallet.walletProfiles[target], 'profile-label'),
-    el('p', 'This profile uses the same recovery words with a separate set of addresses and balance. You can switch back in Settings.'),
+    el('p', 'This profile uses the same recovery words with its own addresses and balance. Your coins stay in the profile that received them. Keep the profile name with your recovery words.'),
     actions(button('Back to settings', settingsDialog), open));
 }
 

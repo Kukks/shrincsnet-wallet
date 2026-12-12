@@ -10,7 +10,7 @@ const asset = { url: "http://localhost/_framework/dotnet.native.wasm", integrity
 const batch = (start, count = 4) => ({ op: "addresses", branch: 0, start, count });
 const yieldTurn = () => new Promise(resolve => setImmediate(resolve));
 
-function fixture(t, { cores = 16, memory = 8, WorkerAvailable = true, shareAsset = true } = {}) {
+function fixture(t, { cores = 16, memory = 8, WorkerAvailable = true, shareAsset = true, profile = "v2" } = {}) {
   const workers = [];
   const calls = [];
   const abort = new AbortController();
@@ -41,7 +41,7 @@ function fixture(t, { cores = 16, memory = 8, WorkerAvailable = true, shareAsset
     t.after(() => previous ? Object.defineProperty(globalThis, key, previous) : delete globalThis[key]);
   }
 
-  const pool = createDerivationPool({ words, id, signal: abort.signal, getAsset: () => shareAsset ? asset : undefined, invoke(request) {
+  const pool = createDerivationPool({ words, id, profile, signal: abort.signal, getAsset: () => shareAsset ? asset : undefined, invoke(request) {
     return new Promise(resolve => calls.push({ request, done: () => resolve({ addresses: [`primary:${request.start}`] }) }));
   } });
   t.after(() => pool.close());
@@ -125,6 +125,30 @@ test("rejects helper wallet mismatches and recovers a crashed lane without its l
   await Promise.all(jobs);
 });
 
+test("v3 helpers must return the expected profile even when the fingerprint matches", async t => {
+  const { pool, calls, workers } = fixture(t, { profile: "v3", cores: 6 });
+  const jobs = [0, 4, 8].map(start => pool.derive(batch(start)));
+  assert.equal(workers.length, 2);
+  for (const worker of workers) {
+    const request = worker.requests[0];
+    assert.equal(request.walletId, id);
+    assert.equal(request.profile, "v3");
+    assert.deepEqual(request.request, { op: "restore", words, profile: "v3" });
+  }
+  workers[0].reply(restore);
+  assert.equal(workers[0].terminated, true);
+  workers[1].reply({ ...restore, profile: "v3" });
+  assert.deepEqual(workers[1].requests[1].request, batch(4));
+  workers[1].reply({ ok: true, cache: "v3-4" });
+  workers[1].reply({ ok: true, cache: "v3-8" });
+  for (const [index, start] of [0, 4, 8].entries()) {
+    await yieldTurn();
+    assert.deepEqual(calls[index].request, index ? { ...batch(start), cache: `v3-${start}` } : batch(start));
+    calls[index].done();
+  }
+  await Promise.all(jobs);
+});
+
 test("startup timeout leaves unassigned work free for the signer and retires the silent helper", async t => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const { pool, calls, workers } = fixture(t, { memory: 4 });
@@ -173,7 +197,7 @@ test("abort rejects queued and active batches and prevents late primary or helpe
   await assert.rejects(pool.derive(batch(12)), reason);
 });
 
-test("a derivation worker only restores Canopy v2 once and exports address caches", async t => {
+async function checkWorker(t, profile, signerWallet) {
   const scope = new EventTarget();
   const calls = [];
   scope.location = new URL("http://localhost/wallet-worker.js?derive=1");
@@ -184,7 +208,7 @@ test("a derivation worker only restores Canopy v2 once and exports address cache
     getAssemblyExports: () => ({ Wallet: { Wasm: { EntryPoint: { Invoke(json) {
       const request = JSON.parse(json);
       calls.push(request);
-      return JSON.stringify(request.op === "restore" ? restore : { ok: true, addresses: ["test"], cache: "keys" });
+      return JSON.stringify(request.op === "restore" ? signerWallet : { ok: true, addresses: ["test"], cache: "keys" });
     } } } } })
   };
   const module = `export const dotnet = { withDiagnosticTracing: () => ({
@@ -203,27 +227,47 @@ test("a derivation worker only restores Canopy v2 once and exports address cache
   } });
   globalThis.self = scope;
   t.after(() => { delete globalThis.self; hook.deregister(); });
-  await import("../web/wallet-worker.js?derive=1");
+  await import("../web/wallet-worker.js?derive=1&fixture=" + t.name);
   let sequence = 0;
-  const invoke = (request, resource) => new Promise(resolve => {
+  const invoke = (request, resource, expectedProfile = profile, walletId = id) => new Promise(resolve => {
     scope.postMessage = ({ id, result }) => {
       assert.equal(id, sequence);
       resolve(result);
     };
-    scope.dispatchEvent(new MessageEvent("message", { data: { id: ++sequence, request, asset: resource } }));
+    scope.dispatchEvent(new MessageEvent("message", { data: {
+      id: ++sequence, request, asset: resource, walletId, profile: expectedProfile
+    } }));
   });
 
   assert.equal((await invoke(batch(0))).ok, false);
-  assert.equal((await invoke({ op: "restore", words, profile: "v1" })).ok, false);
-  const request = { op: "restore", words, profile: "v2" };
-  assert.deepEqual(await invoke(request, asset), restore);
+  assert.equal((await invoke({ op: "restore", words, profile: "v1" }, asset, "v1")).ok, false);
+  const request = { op: "restore", words, profile };
+  assert.equal((await invoke(request, asset, profile, "other wallet")).ok, false);
+  const result = await invoke(request, asset);
   assert.deepEqual(scope.config, { disableNoCacheFetch: true });
   assert.equal(await scope.native.text(), "runtime");
   await assert.rejects(scope.load("dotnetwasm", "dotnet.native.wasm", asset.url, "sha256-different"), /did not match/);
   assert.equal((await invoke(request)).ok, false);
+  assert.equal((await invoke(batch(0), undefined, profile === "v2" ? "v3" : "v2")).ok, false);
+  assert.equal((await invoke(batch(0), undefined, profile, "66".repeat(16))).ok, false);
   for (const op of ["create", "sign", "quote", "lock", "watch", "tree", "exportPsbt", "importPsbt"]) {
     assert.equal((await invoke({ op })).ok, false);
   }
-  assert.deepEqual(await invoke(batch(0)), { ok: true, cache: "keys" });
-  assert.deepEqual(calls, [request, batch(0)]);
-});
+  if (signerWallet.profile === profile && signerWallet.id === id) {
+    assert.deepEqual(result, signerWallet);
+    assert.deepEqual(await invoke(batch(0)), { ok: true, cache: "keys" });
+    assert.deepEqual(calls, [request, batch(0)]);
+  } else {
+    assert.equal(result.ok, false);
+    assert.equal((await invoke(batch(0))).ok, false);
+    assert.deepEqual(calls, [request]);
+  }
+}
+
+for (const profile of ["v2", "v3"]) {
+  test(`a derivation worker only restores Canopy ${profile} once and exports address caches`,
+    t => checkWorker(t, profile, { ...restore, profile }));
+}
+test("a derivation worker denies addresses when v3 restore returns v2", t => checkWorker(t, "v3", restore));
+test("a derivation worker denies addresses for an unexpected v3 fingerprint",
+  t => checkWorker(t, "v3", { ...restore, profile: "v3", id: "66".repeat(16) }));

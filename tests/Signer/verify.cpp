@@ -7,6 +7,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 DataStream ReadHex(const std::string& hex)
 {
@@ -65,11 +66,16 @@ int main()
             prevout_stream >> prevouts.back();
             if (!prevout_stream.empty()) throw std::runtime_error("Invalid prevout");
         }
+        int rejected = 0;
         for (unsigned i = 0; i < tx.vin.size(); i++) {
             auto witness = tx.vin[i].scriptWitness.stack;
-            if (witness.size() != 3 || witness[0].empty() || witness[1].empty() || witness[2].size() != 33)
+            const bool hybrid = witness.size() == 4;
+            if ((!hybrid && witness.size() != 3) || witness[0].empty() ||
+                witness[witness.size() - 2].empty() || witness.back().size() != 33)
                 throw std::runtime_error("Expected a depth-one script witness");
-            const auto signature_error = witness[1].back() == OP_CHECKSHRINCS ?
+            if (hybrid && (witness[0].size() != 5777 || witness[1].size() != 64 || witness[2].size() != 84))
+                throw std::runtime_error("Unexpected hybrid witness lengths");
+            const auto signature_error = !hybrid && witness[1].back() == OP_CHECKSHRINCS ?
                 SCRIPT_ERR_SHRINCS_SIG : SCRIPT_ERR_SCHNORR_SIG;
             RequireError(Check(tx, prevouts, i), SCRIPT_ERR_OK, "Original");
             auto changed = prevouts;
@@ -79,11 +85,30 @@ int main()
             ++changed_tx.vout[0].nValue;
             RequireError(Check(changed_tx, prevouts, i), signature_error, "Changed payment amount");
             changed_tx = tx;
-            witness[2].back() ^= 1;
-            changed_tx.vin[i].scriptWitness.stack = witness;
+            changed_tx.vin[i].scriptWitness.stack.back().back() ^= 1;
             RequireError(Check(changed_tx, prevouts, i), SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH, "Changed Merkle proof");
+            rejected += 3;
+            if (hybrid) {
+                for (int position = 0; position < 2; position++) {
+                    changed_tx = tx;
+                    changed_tx.vin[i].scriptWitness.stack[position][1] ^= 1;
+                    RequireError(Check(changed_tx, prevouts, i), position == 0 ? SCRIPT_ERR_SHRINCS_SIG :
+                                 SCRIPT_ERR_SCHNORR_SIG, "Changed hybrid signature");
+                    changed_tx = tx;
+                    auto& stack = changed_tx.vin[i].scriptWitness.stack;
+                    stack.erase(stack.begin() + position);
+                    if (Check(changed_tx, prevouts, i) == SCRIPT_ERR_OK)
+                        throw std::runtime_error("Accepted a missing hybrid signature");
+                }
+                changed_tx = tx;
+                auto& stack = changed_tx.vin[i].scriptWitness.stack;
+                std::swap(stack[0], stack[1]);
+                if (Check(changed_tx, prevouts, i) == SCRIPT_ERR_OK)
+                    throw std::runtime_error("Accepted reordered hybrid signatures");
+                rejected += 5;
+            }
         }
-        std::cout << "C++ interpreter accepted all three inputs and rejected nine mutations.\n";
+        std::cout << "C++ interpreter accepted all three inputs and rejected " << rejected << " mutations.\n";
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';
         return 1;

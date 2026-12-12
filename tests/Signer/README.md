@@ -8,7 +8,7 @@ From the wallet repository root with .NET 10 and the pinned NBitcoin dependency 
 dotnet run -c Release --project tests/Signer -- /tmp/shrincsnet-signer-vectors.json
 ```
 
-This checks the recovery vectors for [Canopy v1](recovery-v1.json) and [Canopy v2](recovery-v2.json), watch-only reconstruction, PSBT imports, fees in both signing modes, send max, and rejection of changed funding transactions, amounts, keys and duplicate outpoints. The v2 transaction spends two receive outputs at different indices and one change output. Each input has its own SHRINCS key.
+This checks the recovery vectors for [Canopy v1](recovery-v1.json), [Canopy v2](recovery-v2.json), and [Canopy v3](recovery-v3.json), along with watch-only reconstruction, PSBT imports, exact fees, coin selection, and rejection of changed funding transactions, amounts, keys and duplicate outpoints. The v3 tests cover the ordinary Schnorr and hybrid paths. The hybrid witness contains the SHRINCS signature, the second Schnorr signature, the 84-byte script, and the 33-byte control block, in that order. The tests remove, corrupt, and swap the signatures and confirm the interpreter and PSBT import reject each case.
 
 Use Python 3.14 and the pinned [SHRINCSnet node](https://github.com/shrincsnet/bitcoin-dev/tree/52785a92f5cbfa7af4be66354b151d7717b0b38f) to independently rederive the addresses, verify signatures and proofs, and check that changing another input's amount or the recipient amount invalidates each signature.
 
@@ -19,7 +19,7 @@ git -C /tmp/shrincsnet-node checkout --detach FETCH_HEAD
 python3 -B tests/Signer/verify.py /tmp/shrincsnet-node /tmp/shrincsnet-signer-vectors.json
 ```
 
-Pass `--recovery-v2` instead of the signer fixture filename to print the independently derived v2 recovery vectors.
+Pass `--recovery-v2` or `--recovery-v3` in place of the signer fixture filename to print that profile's independently derived recovery vectors.
 
 To also run the C++ interpreter from the same commit, use Linux with CMake, Ninja, a C++23 compiler and the node's build dependencies installed.
 
@@ -35,4 +35,4 @@ g++ -std=c++23 -O2 -I/tmp/shrincsnet-node/src -I/tmp/shrincsnet-node-build/src \
 python3 -B tests/Signer/verify.py /tmp/shrincsnet-node /tmp/shrincsnet-signer-vectors.json /tmp/shrincsnet-verify
 ```
 
-The interpreter explicitly enables P2MR and both Hashcover flags. It accepts all four three-input transactions and rejects 36 variants with changes to another prevout amount, payment amount or the Merkle proof. These tests run offline. They exercise script checks, while the connected wallet separately validates the network checkpoint.
+The interpreter enables P2MR and both Hashcover flags. It checks all six three-input transactions and 69 mutations covering prevout amounts, payment amounts, Merkle proofs, and hybrid signatures. The scripts use synthetic funding and run offline after the dependencies are available.

@@ -37,7 +37,14 @@ const genesis = '010000000000000000000000000000000000000000000000000000000000000
 const activation = '0000002083fd5fc455f8beda229b9aae1b9ef88c7630f82d0c3b996aa6ce84de8601000058315e0dec52fb339ad2bcba83066002d9a6baefe14f9be642885dc5d9fd05f83a8a1c6bae77031ed2113800';
 const faucetUrl = address => 'https://faucet.shrincsnet.com/?address=' + address;
 const legacyVector = JSON.parse(await readFile(new URL('./Signer/recovery-v1.json', import.meta.url), 'utf8'));
+const v2Vector = JSON.parse(await readFile(new URL('./Signer/recovery-v2.json', import.meta.url), 'utf8'));
+const v3Vector = JSON.parse(await readFile(new URL('./Signer/recovery-v3.json', import.meta.url), 'utf8'));
 const originalAddress = legacyVector.outputs[0].address;
+const profiles = {
+  v1: {name: 'Canopy v1 · Original wallet', open: 'Open original wallet'},
+  v2: {name: 'Canopy v2 · Per-address SHRINCS', open: 'Open per-address wallet'},
+  v3: {name: 'Canopy v3 · Schnorr + SHRINCS', open: 'Open hybrid wallet'}
+};
 
 function addressScript(address) {
   const alphabet = 'qpzry9x8gf2tvdw0s3jn54khce6mua7l';
@@ -85,8 +92,9 @@ async function mockExplorer(page, originalFunding, explorer = {}) {
       if (tail === '/utxo') return json(outputs.map(({txid, value}) => ({txid, vout: 0, value, status})));
       if (tail === '/txs') return json(outputs.map(({txid, script, value}) => ({txid, vin: [], vout: [{scriptpubkey: script, value}], status})));
     }
-    const source = originalFunding ?? funding;
-    if (source && pathname === '/api/tx/' + source.txid + '/hex') return text(source.raw);
+    const source = [originalFunding ?? funding, ...(explorer.additionalFunding ?? [])]
+      .find(output => output && pathname === '/api/tx/' + output.txid + '/hex');
+    if (source) return text(source.raw);
     if (pathname === '/api/tx' && route.request().method() === 'POST') {
       const raw = route.request().postData();
       assert.match(raw, /^(?:[0-9a-f]{2})+$/);
@@ -119,32 +127,45 @@ function walletRecord(page) {
   }));
 }
 
-async function showTree(page, branch, index) {
+async function showTree(page, branch, index, hybrid = false) {
   const tree = page.locator('#canopy-tree');
   const name = (branch === 0 ? 'Receive' : 'Change') + ' / ' + index;
   await page.locator('#canopy-addresses').getByRole('button', {name: new RegExp('^' + name + ' tb1z')}).click();
   await tree.getByText(name, {exact: true}).waitFor();
-  await tree.getByRole('tab', {name: 'SHRINCS', exact: true}).click();
+  await tree.getByRole('tab', {name: hybrid ? 'Schnorr + SHRINCS' : 'SHRINCS', exact: true}).click();
   const leaf = tree.getByRole('tabpanel');
   await leaf.getByText('Script and control proof', {exact: true}).click();
-  await leaf.getByText('Public key · 48 B', {exact: true}).click();
-  return leaf.locator('.canopy-proof-row').filter({hasText: 'Public key · 48 B'})
+  const keyName = hybrid ? 'SHRINCS public key · 48 B' : 'Public key · 48 B';
+  await leaf.getByText(keyName, {exact: true}).click();
+  return leaf.locator('.canopy-proof-row').filter({hasText: keyName})
     .locator('.canopy-full-hex').textContent();
 }
 
 async function waitForActiveProfile(page, profile) {
-  const label = profile === 'v1' ? 'Canopy v1 · Original wallet' : 'Canopy v2 · Per-address SHRINCS';
-  await page.locator('#wallet-profile').and(page.getByText(label, {exact: true})).waitFor();
+  await page.locator('#wallet-profile').and(page.getByText(profiles[profile].name, {exact: true})).waitFor();
 }
 
 async function openProfile(page, profile) {
   await page.getByRole('button', {name: 'Settings'}).click();
-  await page.getByRole('button', {
-    name: profile === 'v1' ? 'Open original wallet' : 'Open per-address wallet'
-  }).click();
+  await page.getByRole('button', {name: profiles[profile].open, exact: true}).click();
   await page.getByRole('button', {name: 'Open Canopy ' + profile, exact: true}).click();
   await page.getByRole('dialog', {name: 'Switch wallet profile'}).waitFor({state: 'hidden'});
   await waitForActiveProfile(page, profile);
+}
+
+async function downloadDescriptors(page, profile) {
+  await page.getByRole('button', {name: 'Settings'}).click();
+  await page.getByRole('button', {name: 'Export watch-only descriptors'}).click();
+  const download = page.waitForEvent('download');
+  await page.getByRole('button', {name: 'Download descriptors'}).click();
+  const file = await download;
+  assert.equal(file.suggestedFilename(), profile === 'v3' ? 'canopy-v3-watch-only.txt' : 'canopy-watch-only.txt');
+  const descriptors = (await readFile(await file.path(), 'utf8')).trim().split('\n');
+  assert.equal(descriptors.length, await page.locator('#canopy-addresses .canopy-address-row').count());
+  assert.ok(descriptors.length >= 40);
+  assert.equal(new Set(descriptors).size, descriptors.length);
+  await page.getByRole('button', {name: 'Close dialog'}).click();
+  return descriptors;
 }
 
 function waitForLiveBalance(page, amount) {
@@ -280,6 +301,7 @@ async function checkInitialSync() {
 
     await page.goto(url);
     await page.getByRole('button', {name: 'Create test wallet'}).click();
+    await waitForActiveProfile(page, 'v3');
     await page.getByRole('button', {name: 'Receive', exact: true}).click();
     const receive = page.getByRole('dialog', {name: 'Receive test coins'});
     await receive.getByText('Watching this address for incoming test coins.', {exact: true}).waitFor();
@@ -409,7 +431,7 @@ async function checkCachedSync(page, explorer) {
     const review = send.getByRole('button', {name: 'Review transaction'});
     await recipient.fill(originalAddress);
     await amount.fill('50000');
-    await mode.selectOption('shrincs');
+    await mode.selectOption('hybrid');
     assert.equal(await review.isDisabled(), true);
     await amount.press('Enter');
     assert.equal(await page.getByRole('heading', {name: 'Review transaction'}).isVisible(), false);
@@ -443,7 +465,7 @@ async function checkCachedSync(page, explorer) {
     await review.and(page.locator(':enabled')).waitFor({timeout: coldDiscoveryTimeout});
     assert.equal(await recipient.inputValue(), originalAddress);
     assert.equal(await amount.inputValue(), '50000');
-    assert.equal(await mode.inputValue(), 'shrincs');
+    assert.equal(await mode.inputValue(), 'hybrid');
     await toast.getByText('+20,000 sats', {exact: true}).waitFor();
     await toast.getByRole('button', {name: 'Dismiss payment notification'}).click();
     await closeDialog.click();
@@ -486,7 +508,7 @@ try {
   }
   await create.click();
   await page.getByRole('heading', {name: 'Wallet overview'}).waitFor();
-  await waitForActiveProfile(page, 'v2');
+  await waitForActiveProfile(page, 'v3');
   if (process.env.CANOPY_SHOTS) {
     await page.screenshot({path: join(process.env.CANOPY_SHOTS, 'canopy-one-click.png'), fullPage: true});
   }
@@ -529,7 +551,7 @@ try {
   assert.equal(words.length, 12);
   await page.getByRole('button', {name: 'Close dialog'}).click();
   await checkCachedSync(page, explorer);
-  await waitForActiveProfile(page, 'v2');
+  await waitForActiveProfile(page, 'v3');
   assert.equal(await toast.isVisible(), false);
   assert.equal(await page.getByRole('button', {name: 'Unlock wallet'}).isVisible(), false);
   await page.getByRole('button', {name: 'Settings'}).click();
@@ -565,18 +587,23 @@ try {
   await page.getByLabel('Wallet password').fill(password);
   await page.getByRole('button', {name: 'Unlock', exact: true}).click();
   await waitForLiveBalance(page, '120,000');
-  await waitForActiveProfile(page, 'v2');
+  await waitForActiveProfile(page, 'v3');
   const keys = [];
-  for (const [branch, index] of [[0, 0], [0, 1], [1, 0]]) keys.push(await showTree(page, branch, index));
+  for (const [branch, index] of [[0, 0], [0, 1], [1, 0]]) keys.push(await showTree(page, branch, index, true));
   assert.equal(new Set(keys).size, 3);
   assert.ok(keys.every(key => /^[0-9a-f]{96}$/.test(key)));
   const tree = page.locator('#canopy-tree');
-  await tree.getByText('Script · 50 B', {exact: true}).waitFor();
+  const hybridLeaf = tree.getByRole('tabpanel');
+  await hybridLeaf.getByText('Script · 84 B', {exact: true}).waitFor();
+  await hybridLeaf.getByText('Schnorr public key · 32 B', {exact: true}).waitFor();
+  await tree.getByText('OP_CHECKSIGVERIFY', {exact: true}).first().waitFor();
   assert.equal(await tree.getByText('OP_DROP', {exact: true}).count(), 0);
-  await tree.getByText('Key derivation · Canopy v2', {exact: true}).click();
-  await tree.getByText("m/360'/1'/1850'/1'/0'", {exact: true}).waitFor();
+  await tree.getByText('Key derivation · Canopy v3', {exact: true}).click();
+  for (const label of ['Schnorr only · BIP32', 'Hybrid Schnorr · BIP32', 'Hybrid SHRINCS · Hardened per address']) {
+    await tree.getByText(label, {exact: true}).waitFor();
+  }
   if (process.env.CANOPY_SHOTS) {
-    await tree.screenshot({path: join(process.env.CANOPY_SHOTS, 'canopy-v2-shrincs-proof.png')});
+    await tree.screenshot({path: join(process.env.CANOPY_SHOTS, 'canopy-v3-hybrid-proof.png')});
   }
   await page.getByRole('button', {name: 'Receive', exact: true}).click();
   await page.getByRole('img', {name: /QR code/}).locator('svg').waitFor();
@@ -611,27 +638,26 @@ try {
     await page.setViewportSize({width: 1440, height: 960});
   }
 
-  await page.getByRole('button', {name: 'Settings'}).click();
-  await page.getByRole('button', {name: 'Export watch-only descriptors'}).click();
-  const descriptorDownload = page.waitForEvent('download');
-  await page.getByRole('button', {name: 'Download descriptors'}).click();
-  const descriptors = (await readFile(await (await descriptorDownload).path(), 'utf8')).trim().split('\n');
-  assert.equal(descriptors.length, await page.locator('#canopy-addresses .canopy-address-row').count());
-  assert.ok(descriptors.length >= 40);
-  assert.equal(new Set(descriptors).size, descriptors.length);
-  assert.ok(descriptors.every(descriptor => /^mr\(\{pk\([0-9a-f]{64}\),shrincs\([0-9a-f]{96}\)\}\)#[a-z0-9]{8}$/.test(descriptor)));
+  const descriptors = await downloadDescriptors(page, 'v3');
+  for (const descriptor of descriptors) {
+    const parsed = descriptor.match(/^mr\(\{pk\(([0-9a-f]{64})\),raw\(20([0-9a-f]{64})ad30[0-9a-f]{96}d2\)\}\)#[a-z0-9]{8}$/);
+    assert.ok(parsed, 'A v3 watch descriptor must commit to both signing paths');
+    assert.notEqual(parsed[1], parsed[2]);
+  }
   assert.ok(descriptors[0].includes(keys[0]));
   assert.ok(descriptors[1].includes(keys[1]));
   assert.ok(descriptors.some(descriptor => descriptor.includes(keys[2])));
-  await page.getByRole('button', {name: 'Close dialog'}).click();
-
-  for (const mode of ['schnorr', 'shrincs']) {
+  for (const mode of ['schnorr', 'hybrid']) {
     await page.getByRole('button', {name: 'Send test coins'}).click();
-    await page.getByLabel('Recipient address').fill(mode === 'shrincs' ? destination.toUpperCase() : destination);
+    await page.getByLabel('Recipient address').fill(mode === 'hybrid' ? destination.toUpperCase() : destination);
     await page.getByLabel('Amount in sats').fill('50000');
-    await page.getByLabel('Signing method').selectOption(mode);
+    const signing = page.getByLabel('Signing method');
+    assert.equal(await signing.inputValue(), 'hybrid');
+    assert.deepEqual(await signing.locator('option').evaluateAll(options => options.map(option => option.value).sort()), ['hybrid', 'schnorr']);
+    if (mode === 'schnorr') await signing.selectOption(mode);
     await page.getByRole('button', {name: 'Review transaction'}).click();
     await page.getByRole('heading', {name: 'Review transaction'}).waitFor();
+    await page.locator('.review').getByText(mode === 'hybrid' ? 'Schnorr + SHRINCS' : 'Schnorr only', {exact: true}).waitFor();
     assert.equal(broadcast, 0);
     if (mode === 'schnorr') {
       await page.getByText('Partially signed transaction (PSBT)', {exact: true}).click();
@@ -658,10 +684,21 @@ try {
     await page.getByRole('heading', {name: 'Transaction signed'}).waitFor();
     await page.locator('#wallet-dialog').getByRole('button', {name: 'Inspect witness', exact: true}).click();
     const witness = page.locator('#canopy-inspector');
-    await witness.getByText('P2MR script path', {exact: true}).first().waitFor();
-    if (mode === 'shrincs') {
-      await witness.locator('summary').getByText('Stateless SHRINCS signature', {exact: true}).waitFor();
-      await witness.locator('summary').getByText('50 B', {exact: true}).waitFor();
+    const pathLabel = mode === 'hybrid' ? 'P2MR · Schnorr + SHRINCS' : 'P2MR script path';
+    await witness.getByText(pathLabel, {exact: true}).first().waitFor();
+    if (mode === 'hybrid') {
+      const stack = witness.locator('.canopy-stack-item > summary');
+      assert.deepEqual(await stack.locator('strong').allTextContents(), ['SHRINCS signature', 'Schnorr signature', 'Tapscript', 'Control block']);
+      for (const [index, bytes] of ['5,777 B', '64 B', '84 B', '33 B'].entries()) {
+        await stack.nth(index).getByText(bytes, {exact: true}).waitFor();
+      }
+      await page.setViewportSize({width: 360, height: 780});
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 360);
+      if (process.env.CANOPY_SHOTS) {
+        await witness.getByRole('heading', {name: 'Witness stack', exact: true}).scrollIntoViewIfNeeded();
+        await page.screenshot({path: join(process.env.CANOPY_SHOTS, 'canopy-v3-hybrid-witness-mobile.png'), animations: 'disabled'});
+      }
+      await page.setViewportSize({width: 1440, height: 960});
     }
     await page.getByRole('button', {name: 'Close witness inspector'}).click();
     assert.equal(broadcast, 0);
@@ -682,12 +719,14 @@ try {
   recovered.setDefaultTimeout(90_000);
   recovered.on('pageerror', error => errors.push(error.message));
   const originalFunding = fundingOutput(originalAddress);
-  const recoveredExplorer = {};
+  const v2Funding = fundingOutput(v2Vector.outputs[0].address, 80_000);
+  const v3Funding = fundingOutput(v3Vector.outputs[0].address, 90_000);
+  const recoveredExplorer = {additionalFunding: [v2Funding, v3Funding]};
   await mockExplorer(recovered, originalFunding, recoveredExplorer);
   await recovered.goto(url);
   await recovered.getByRole('button', {name: 'Restore a test wallet'}).click();
   await recovered.getByLabel('Your 12 recovery words').fill(words.join(' '));
-  assert.equal(await recovered.getByLabel('Wallet profile').inputValue(), 'v2');
+  assert.equal(await recovered.getByLabel('Wallet profile').inputValue(), 'v3');
   await recovered.getByRole('button', {name: 'Restore wallet', exact: true}).click();
   await recovered.getByRole('heading', {name: 'Wallet overview'}).waitFor();
   const restoredAddress = await recovered.evaluate(async () => {
@@ -737,8 +776,36 @@ try {
   }
   await recovered.reload();
   await waitForActiveProfile(recovered, 'v2');
-  await waitForLiveBalance(recovered, '0');
+  await waitForLiveBalance(recovered, '80,000');
   assert.equal(await recovered.locator('#canopy-addresses').getByRole('button', {name: 'Receive / 0 ' + originalAddress}).count(), 0);
+  const v2Key = await showTree(recovered, 0, 0);
+  assert.equal(v2Key, v2Vector.outputs[0].shrincsScript.slice(2, -2));
+  await recovered.locator('#canopy-tree').getByText('Script · 50 B', {exact: true}).waitFor();
+  const v2Descriptors = await downloadDescriptors(recovered, 'v2');
+  assert.ok(v2Descriptors.every(descriptor => /^mr\(\{pk\([0-9a-f]{64}\),shrincs\([0-9a-f]{96}\)\}\)#[a-z0-9]{8}$/.test(descriptor)));
+  assert.ok(v2Descriptors[0].includes(v2Key));
+  await recovered.getByRole('button', {name: 'Send test coins'}).click();
+  const v2Signing = recovered.getByLabel('Signing method');
+  assert.deepEqual(await v2Signing.locator('option').evaluateAll(options => options.map(option => option.value).sort()), ['schnorr', 'shrincs']);
+  await v2Signing.selectOption('shrincs');
+  await recovered.getByLabel('Recipient address').fill(originalAddress);
+  await recovered.getByLabel('Amount in sats').fill('10000');
+  await recovered.getByRole('button', {name: 'Review transaction'}).click();
+  await recovered.getByRole('button', {name: 'Sign transaction'}).click();
+  await recovered.getByRole('heading', {name: 'Transaction signed'}).waitFor();
+  await recovered.locator('#wallet-dialog').getByRole('button', {name: 'Inspect witness', exact: true}).click();
+  await recovered.locator('#canopy-inspector summary').getByText('Stateless SHRINCS signature', {exact: true}).waitFor();
+  await recovered.getByRole('button', {name: 'Close witness inspector'}).click();
+  await recovered.getByRole('button', {name: 'Close dialog'}).click();
+  await openProfile(recovered, 'v3');
+  await waitForLiveBalance(recovered, '90,000');
+  assert.equal(await showTree(recovered, 0, 0, true), v3Vector.outputs[0].shrincsScript.slice(70, -2));
+  const v3Tree = recovered.locator('#canopy-tree');
+  const schnorrProof = v3Tree.locator('.canopy-proof-row').filter({hasText: 'Schnorr public key · 32 B'});
+  await schnorrProof.getByText('Schnorr public key · 32 B', {exact: true}).click();
+  assert.equal(await schnorrProof.locator('.canopy-full-hex').textContent(), v3Vector.outputs[0].shrincsScript.slice(2, 66));
+  await v3Tree.getByText('Key derivation · Canopy v3', {exact: true}).click();
+  await v3Tree.getByText(v3Vector.outputs[0].hybridSchnorrPath, {exact: true}).waitFor();
   await openProfile(recovered, 'v1');
   await waitForLiveBalance(recovered, '120,000');
   await recovered.locator('#canopy-addresses').getByRole('button', {name: 'Receive / 0 ' + originalAddress}).waitFor();
@@ -806,7 +873,7 @@ try {
   await temporary.getByRole('button', {name: 'Create test wallet'}).waitFor();
   await temporary.close();
   assert.deepEqual(errors, []);
-  console.log('Canopy Chromium integration passed with v2 per-address keys, v1 funded recovery, profile switching, watch exports, both signing routes, and one mocked broadcast.');
+  console.log('Canopy Chromium integration passed with funded v1/v2/v3 recovery, profile switching, watch exports, v3 hybrid and Schnorr, v2 SHRINCS, and one mocked broadcast.');
 } finally {
   await browser.close();
   await new Promise(resolve => server.close(resolve));
