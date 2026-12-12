@@ -34,6 +34,8 @@ Canopy saves new and restored demo wallets in this browser and reopens them on r
 
 Settings can show the recovery words, close the session, remove the saved wallet, or add password protection. Adding a password replaces the browser-key vault with AES-GCM encryption using PBKDF2-SHA256 and 600,000 iterations. Existing password-protected wallets still require their password. The storage mode leaves derived keys and addresses unchanged. Signing runs in a dedicated .NET WASM worker, and SHRINCS uses stateless signatures every time, including after restore.
 
+Canopy encrypts its saved dashboard data in this browser and keeps a separate copy for each recovery profile. Closing the session hides the dashboard until you reopen the wallet. **Remove wallet from browser** clears the saved views for both profiles. Adding password protection clears the views associated with the previous vault.
+
 Discovery uses a gap of 20 unused addresses on each branch and scans through this browser's saved issuance positions. [Recovery limits](docs/recovery-v1.md#recover-or-watch)
 
 Settings exports public Hashcover descriptors. Canopy v2 exports one fixed descriptor per watched address, ordered by receive index and then change index. Export again to give a watcher a longer range. Canopy v1 exports two ranged descriptors, one for each branch. Keep these exports private to avoid linking your addresses.
@@ -47,6 +49,8 @@ Use **Coin control** to choose individual unspent outputs. Each output shows its
 Choose **Faucet** on the balance card to request test coins to your current receiving address through the official SHRINCSnet faucet API. Canopy fetches current limits when you open the dialog and sends the address and amount when you press **Request test coins**. If the in-app request is unavailable, the dialog and Receive both link to the [SHRINCSnet faucet](https://faucet.shrincsnet.com/) with your receiving address filled in.
 
 Canopy checks the SHRINCSnet genesis and Hashcover activation block at height 1850. It subscribes to address script hashes in batches through [SHRINCSnet Electrum](https://shrincsnet.com/) and updates the visible wallet when subscriptions change. If Electrum is unavailable, the [explorer API](https://mempool.shrincsnet.com/) refreshes issued and pending addresses while the wallet is visible. The same API provides funding transactions and transaction details. These services can see your IP address and track the addresses or script hashes the wallet queries.
+
+After reopening a wallet, Canopy can show the last saved balance, activity and watched addresses while discovery runs in the background. The **Saved** status marks data that may be out of date. You can enter a payment draft during sync. Canopy needs fresh network data before it can review the payment.
 
 Wallet activity shows up to 25 recent transactions per watched address. Unconfirmed funds appear separately in the wallet and Receive dialog. Spending uses confirmed outputs by default. Enable **Allow unconfirmed inputs** in the payment form to use outputs still in mempool. A parent transaction can disappear from the mempool, making any spending transaction invalid until its parent is accepted again. Before signing or accepting a PSBT, Canopy checks each selected funding transaction against its transaction ID, amount and wallet script. The review shows the actual signature-path fee and change. Stateless SHRINCS signatures are 5,777 bytes each, so that path costs more in fees than Schnorr.
 
@@ -66,7 +70,7 @@ git -C .deps/shrincsnet-reference checkout --detach FETCH_HEAD
 python tests/Signer/verify.py .deps/shrincsnet-reference .deps/public-vectors.json
 ```
 
-With a built `dist/`, the Playwright tests exercise the real browser WASM runtime and the UI. The browser tests cover wallet creation in one click, encrypted recovery, PSBT import and export, both signature paths, live-style mempool updates, the watched address list, and transaction witness details. The tests use simulated network data and intercept the broadcast handoff.
+With a built `dist/`, the Playwright tests exercise the real browser WASM runtime and the UI. They cover wallet creation in one click, encrypted recovery, the saved dashboard and payment drafts during background sync, PSBT import and export, both signature paths, live-style mempool updates, watched addresses, and transaction witness details. The tests use simulated network data and intercept the broadcast handoff.
 
 ```sh
 npm install --no-save --no-package-lock playwright@1.61.1

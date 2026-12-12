@@ -9,6 +9,7 @@ let coins = new Map();
 let manual;
 let drawPicker;
 let picker;
+let sourceLabel = '';
 
 function node(tag, value = '', className = '') {
   const element = document.createElement(tag);
@@ -113,12 +114,23 @@ export function renderCoinControl(snapshot) {
 
 export function resetCoinControl() {
   picker?.close();
+  sourceLabel = '';
   walletId = undefined;
   coins.clear();
   manual = undefined;
   if (card) {
     card.hidden = true;
     card.replaceChildren();
+  }
+}
+
+export function setCoinSource(label) {
+  if (sourceLabel === label) return;
+  sourceLabel = label;
+  const badge = picker?.querySelector('.coin-source');
+  if (badge) {
+    badge.textContent = sourceLabel;
+    badge.hidden = !sourceLabel;
   }
 }
 
@@ -175,7 +187,9 @@ export function coinPicker(initial = coinSelection(), applied) {
   title.id = 'coin-picker-title';
   const close = button('×', () => modal.close(), 'close');
   close.setAttribute('aria-label', 'Close coin selector');
-  header.append(title, close);
+  const source = node('span', sourceLabel, 'fine coin-source');
+  source.hidden = !sourceLabel;
+  header.append(title, source, close);
 
   const plot = node('div', '', 'coin-picker-plot');
   const stats = node('div', '', 'coin-picker-stats');

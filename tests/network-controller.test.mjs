@@ -351,3 +351,156 @@ test("manual coin control preserves exact inputs and rejects stale or unapproved
     await controller.lock();
   }
 });
+
+test("saved previews survive failed background scans and stay scoped to the unlocked wallet", { timeout: 5000 }, async () => {
+  const values = new Map();
+  globalThis.localStorage = {
+    get length() { return values.size; },
+    getItem: key => values.get(key) ?? null,
+    setItem: (key, value) => values.set(key, value),
+    removeItem: key => values.delete(key)
+  };
+  const alphabet = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+  const derive = (profile, branch, index) => "tb1z" + "q".repeat(54) +
+    alphabet[profile === "v2" ? 0 : 1] + alphabet[branch] + alphabet[index >> 5] + alphabet[index & 31];
+  const cacheKey = (record, profile) => "shrincsnet-wallet/snapshot-cache/v1/" + record + "/" + profile;
+  const empty = { used: false, confirmed: 0, pending: 0, history: [], utxos: [] };
+  let record;
+  let active;
+  let restoreGate;
+  let runScan;
+  let mismatched = false;
+  let chainChecks = 0;
+  const batches = [];
+  globalThis.walletTest = {
+    exists: () => !!record,
+    identity: () => record.id,
+    save: async payload => {
+      record = { id: record ? "new-cache-vault" : "old-cache-vault", payload };
+      return record.id;
+    },
+    loadRecord: async () => record,
+    remove: () => { record = undefined; },
+    async invoke(req) {
+      switch (req.op) {
+        case "create": active = "v2"; return { words, id, profile: "v2" };
+        case "restore":
+          await restoreGate;
+          active = req.profile;
+          return { id: mismatched ? "55".repeat(16) : active === "v2" ? id : originalId, profile: active };
+        case "lock": active = undefined; return {};
+        case "addresses": return { addresses: Array.from({ length: req.count }, (_, i) =>
+          derive(active, req.branch, req.start + i)) };
+        default: throw new Error("Unexpected engine action " + req.op);
+      }
+    },
+    networkStatus: async () => {
+      chainChecks++;
+      return { height: 1850 };
+    },
+    faucetUrl: () => "https://example.test/",
+    openWalletScanner: async ({ signal }) => ({
+      live: true, height: 1850, connection: 1, refresh: async () => {},
+      async scan(targets) {
+        signal.throwIfAborted();
+        batches.push(targets);
+        await runScan?.();
+        return targets.map(target => target === derive("v2", 0, 0) ? {
+          ...empty, used: true, confirmed: 10_000,
+          history: [{ txid: funding, confirmed: true, time: 160, delta: 10_000 }],
+          utxos: [{ txid: funding, vout: 0, confirmed: true, value: 10_000 }]
+        } : empty);
+      }
+    })
+  };
+  async function persisted(key) {
+    while (!values.has(key)) await new Promise(resolve => setTimeout(resolve, 5));
+  }
+  try {
+    await controller.create();
+    assert.equal(await controller.prepareFreshReceive(), derive("v2", 0, 0));
+    assert.equal(chainChecks, 0);
+    await controller.verifyFaucetAddress(derive("v2", 0, 0));
+    assert.equal(chainChecks, 1);
+    await controller.save("initial password");
+    const settled = await controller.sync();
+    assert.equal(settled.balance, 10_000);
+    assert.equal(settled.address, derive("v2", 0, 1));
+    await persisted(cacheKey("old-cache-vault", "v2"));
+    await controller.save("updated password");
+    assert.equal(values.has(cacheKey("old-cache-vault", "v2")), false);
+    await persisted(cacheKey("new-cache-vault", "v2"));
+    assert.equal(await controller.nextAddress(), derive("v2", 0, 2));
+    await controller.lock();
+
+    const signer = Promise.withResolvers();
+    restoreGate = signer.promise;
+    const savedPreview = Promise.withResolvers();
+    const opening = controller.unlock("updated password", savedPreview.resolve);
+    const preview = await savedPreview.promise;
+    assert.equal(controller.activeProfile(), undefined);
+    assert.equal(preview.profile, "v2");
+    assert.equal(preview.saved, "password");
+    assert.equal(preview.cached, true);
+    assert.equal(preview.live, false);
+    assert.ok(preview.cachedAt > 0);
+    assert.equal(preview.balance, settled.balance);
+    assert.deepEqual(preview.coins, settled.coins);
+    assert.equal(preview.address, null);
+    assert.equal(preview.watched.find(row => row.branch === 0 && row.index === 1).phase, "issued");
+    assert.equal(preview.watched.some(row => row.branch === 0 && row.current), false);
+    await assert.rejects(controller.quote(payment), /Unlock/);
+    signer.resolve();
+    await opening;
+    restoreGate = undefined;
+    assert.deepEqual(controller.cachedSnapshot(), preview);
+
+    const stalled = Promise.withResolvers();
+    const scanning = Promise.withResolvers();
+    runScan = () => {
+      scanning.resolve();
+      return stalled.promise;
+    };
+    const background = controller.sync({ fast: true });
+    const failed = assert.rejects(background, /temporarily unavailable/);
+    await scanning.promise;
+    assert.equal(batches.at(-1).length, 40);
+    await assert.rejects(controller.quote(payment), /syncing/);
+    await assert.rejects(controller.nextAddress(), /syncing/);
+    stalled.reject(new Error("temporarily unavailable"));
+    await failed;
+    assert.deepEqual(controller.cachedSnapshot(), preview);
+    await assert.rejects(controller.quote({ ...payment, selectedOutpoints: [funding + ":0"] }), /syncing/);
+
+    const hanging = Promise.withResolvers();
+    const scanStarted = Promise.withResolvers();
+    runScan = () => {
+      scanStarted.resolve();
+      return hanging.promise;
+    };
+    const cancelled = assert.rejects(controller.sync(), { name: "AbortError" });
+    await scanStarted.promise;
+    await controller.switchProfile("v1", () => assert.fail("Unscanned profiles have no preview."));
+    await cancelled;
+    assert.equal(controller.cachedSnapshot(), undefined);
+    runScan = undefined;
+    assert.equal((await controller.sync()).balance, 0);
+    await persisted(cacheKey("new-cache-vault", "v1"));
+    hanging.resolve();
+
+    const back = Promise.withResolvers();
+    await controller.switchProfile("v2", back.resolve);
+    assert.equal((await back.promise).id, id);
+    assert.equal(controller.cachedSnapshot().id, id);
+    assert.equal((await controller.sync()).address, derive("v2", 0, 2));
+    await controller.lock();
+    mismatched = true;
+    await controller.unlock("updated password");
+    assert.equal(controller.cachedSnapshot(), undefined);
+    await controller.reset();
+    assert.equal(values.has(cacheKey("new-cache-vault", "v1")), false);
+    assert.equal(values.has(cacheKey("new-cache-vault", "v2")), false);
+  } finally {
+    await controller.lock();
+  }
+});

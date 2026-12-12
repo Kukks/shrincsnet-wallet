@@ -3,7 +3,7 @@ import { qrSvg } from './qr.js';
 import { renderShowcase, clearShowcase } from './showcase.js';
 import { openSignedWitness } from './showcase.js';
 import { renderDashboard, resetDashboard, placeToast } from './dashboard.js';
-import { renderCoinControl, resetCoinControl, coinSelection, coinPicker, clearCoinSelection } from './coins.js';
+import { renderCoinControl, resetCoinControl, setCoinSource, coinSelection, coinPicker, clearCoinSelection } from './coins.js';
 import { getFaucetInfo, claimTestCoins } from './faucet.js';
 import './dialog-viewport.js';
 
@@ -14,16 +14,21 @@ const close = dialog.querySelector('.close');
 const sats = value => new Intl.NumberFormat().format(value);
 let saved = null;
 let unlocked = false;
-let synced = false;
+let profile;
 let state = null;
 let firstReceiveAddress;
-let busy = false;
+let busy;
 let scanning = false;
+let watching = false;
+let watchDelay;
+let syncError;
+let lastSyncAt;
 let paymentOpen = false;
 let generation = 0;
 let stopWatching;
 let updateReceive;
 let updateFaucet;
+let updatePaymentControls;
 
 function el(tag, text = '', className = '') {
   const node = document.createElement(tag);
@@ -66,6 +71,7 @@ function actions(...items) {
 }
 
 function modal(title, ...items) {
+  updateReceive = updateFaucet = updatePaymentControls = undefined;
   byId('dialog-title').textContent = title;
   content.replaceChildren(...items);
   content.scrollTop = 0;
@@ -77,15 +83,17 @@ function lockedView() {
   ++generation;
   stopWatching?.();
   stopWatching = undefined;
-  updateReceive = undefined;
-  updateFaucet = undefined;
+  finishWatch();
+  updateReceive = updateFaucet = updatePaymentControls = undefined;
   clearShowcase();
   resetDashboard();
   resetCoinControl();
   scanning = false;
+  syncError = undefined;
+  lastSyncAt = undefined;
   paymentOpen = false;
   unlocked = false;
-  synced = false;
+  profile = undefined;
   state = null;
   firstReceiveAddress = undefined;
   byId('open-faucet').disabled = true;
@@ -104,18 +112,36 @@ function lockedView() {
   byId('refresh').disabled = false;
 }
 
-function dashboard() {
-  const profile = wallet.activeProfile();
-  unlocked = true;
+function showDashboard(active) {
+  profile = active;
   byId('welcome').hidden = true;
   byId('dashboard').hidden = false;
   byId('wallet-profile').textContent = wallet.walletProfiles[profile];
-  for (const id of ['receive', 'guide-receive', 'send']) byId(id).disabled = profile === 'v2';
   byId('session-reminder').hidden = saved;
   byId('open-settings').hidden = false;
+}
+
+function showPreview(snapshot, release) {
+  saved = snapshot.saved;
+  showDashboard(snapshot.profile);
+  renderSnapshot(snapshot);
   if (dialog.open) dialog.close();
-  watchVisible();
+  release?.();
+}
+
+function dashboard() {
+  const active = wallet.activeProfile();
+  const snapshot = wallet.cachedSnapshot();
+  if (profile !== active || state?.cached && state.id !== snapshot?.id) {
+    if (profile) lockedView();
+    if (dialog.open) dialog.close();
+  }
+  unlocked = true;
+  showDashboard(active);
+  if (dialog.open && byId('dialog-title').textContent === 'Wallet settings') settingsDialog();
+  if (snapshot) renderSnapshot(snapshot);
   refresh();
+  watchVisible();
 }
 
 function showOpenedWallet(result) {
@@ -125,7 +151,7 @@ function showOpenedWallet(result) {
 }
 
 function activeReceiveAddress() {
-  return synced ? state.address : firstReceiveAddress;
+  return state ? state.address : firstReceiveAddress;
 }
 
 function errorMessage(error) {
@@ -134,7 +160,11 @@ function errorMessage(error) {
 
 async function task(node, action, working = 'Working…') {
   if (busy) return;
-  busy = true;
+  const token = { node };
+  busy = token;
+  const release = () => {
+    if (busy === token) busy = undefined;
+  };
   notice();
   const previous = node.textContent;
   node.disabled = true;
@@ -144,7 +174,7 @@ async function task(node, action, working = 'Working…') {
   dialogError.setAttribute('role', 'alert');
   dialogError.dataset.error = '';
   try {
-    await action();
+    await action(release);
   } catch (error) {
     if (dialog.open) {
       content.querySelector('[role=alert]')?.remove();
@@ -154,9 +184,11 @@ async function task(node, action, working = 'Working…') {
       content.scrollTop = 0;
     } else notice(errorMessage(error), true);
   } finally {
-    busy = false;
+    release();
     node.disabled = false;
     node.textContent = previous;
+    updateReceive?.();
+    updatePaymentControls?.();
   }
 }
 
@@ -166,6 +198,7 @@ function submit(form, label, action, waiting) {
   form.append(node);
   form.addEventListener('submit', event => {
     event.preventDefault();
+    if (node.disabled) return;
     task(node, action, waiting);
   });
   return node;
@@ -222,85 +255,176 @@ function unlockDialog() {
   const form = el('form');
   const password = input('password', { required: true, autocomplete: 'current-password' });
   form.append(field('Wallet password', password));
-  submit(form, 'Unlock', async () => {
-    const result = await wallet.unlock(password.value);
+  submit(form, 'Unlock', async release => {
+    const secret = password.value;
     password.value = '';
-    showOpenedWallet(result);
+    await reopenWallet(preview => wallet.unlock(secret, preview), release);
   }, 'Decrypting…');
   modal('Unlock test wallet', form);
 }
 
+async function reopenWallet(open, release) {
+  const attempt = generation;
+  try {
+    const result = await open(snapshot => {
+      if (attempt === generation) showPreview(snapshot, release);
+    });
+    if (attempt === generation) showOpenedWallet(result);
+  } catch (error) {
+    if (attempt === generation && profile && !unlocked) {
+      if (dialog.open) dialog.close();
+      lockedView();
+    }
+    throw error;
+  }
+}
+
+async function prepareReceive() {
+  const attempt = generation;
+  const address = await wallet.prepareFreshReceive().catch(() => undefined);
+  if (!unlocked || attempt !== generation || state || !address) return;
+  firstReceiveAddress = address;
+  renderSync();
+  updateFaucet?.();
+}
+
+function renderSync() {
+  const updating = !unlocked || scanning || watching && !watchDelay || !syncError && (!state || state.cached);
+  const stale = state && (state.cached || updating || syncError);
+  const label = byId('chain-status');
+  const detail = byId('sync-detail');
+  const time = lastSyncAt ? new Date(lastSyncAt) : undefined;
+  const phase = updating ? 'updating' : syncError ? 'failed' : 'ready';
+  setCoinSource(state ? state.cached || syncError ? 'Saved outputs' : '' : 'Waiting for balance');
+  label.dataset.sync = phase;
+  label.toggleAttribute('data-updating', updating);
+  label.textContent = state ? `${stale ? 'Saved' : state.live ? 'Live' : 'Auto-refresh'} · Block ${sats(state.height)}`
+    : updating ? 'Checking connection' : 'Sync unavailable';
+  label.title = time ? `Last synced ${time.toLocaleString()}` : '';
+  const savedTime = !time ? '' : time.toDateString() === new Date().toDateString()
+    ? time.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
+    : time.toLocaleDateString([], { month: 'short', day: 'numeric' });
+  const detailText = updating ? savedTime ? `Updating · ${savedTime}` : 'Updating…'
+    : syncError ? savedTime ? `Update failed · ${savedTime}` : 'Update failed'
+    : '';
+  if (detail.textContent !== detailText) detail.textContent = detailText;
+  detail.title = syncError || label.title;
+  byId('refresh').disabled = !unlocked || scanning || watching;
+  const receive = !!activeReceiveAddress();
+  for (const id of ['receive', 'guide-receive', 'open-faucet']) byId(id).disabled = !receive;
+  updateReceive?.();
+  updatePaymentControls?.();
+}
+
 async function refresh() {
-  if (!unlocked || scanning) return;
+  if (!unlocked || scanning || watching) return;
   scanning = true;
   const attempt = generation;
-  const refreshButton = byId('refresh');
-  refreshButton.disabled = true;
-  byId('chain-status').textContent = 'Syncing…';
-  notice();
+  renderSync();
+  if (!state && !firstReceiveAddress) prepareReceive();
   try {
-    if (wallet.activeProfile() === 'v2' && !state && !firstReceiveAddress) {
-      byId('chain-status').textContent = 'Preparing address…';
-      const receive = await wallet.prepareFreshReceive().catch(() => undefined);
-      if (!unlocked || attempt !== generation) return;
-      if (receive && !synced) {
-        firstReceiveAddress = receive;
-        for (const id of ['receive', 'guide-receive', 'open-faucet']) byId(id).disabled = false;
-      }
-    }
     const snapshot = await wallet.sync({onProgress: ({ scanned, deriving, derived, checking }) => {
-      if (!unlocked || attempt !== generation) return;
-      byId('chain-status').textContent = deriving
+      if (!unlocked || state || attempt !== generation) return;
+      byId('sync-detail').textContent = deriving
         ? `Deriving ${derived}/${deriving} keys…` : `Scanning ${scanned + (checking ?? 0)} addresses…`;
     }});
     if (!unlocked || attempt !== generation) return;
     renderSnapshot(snapshot);
   } catch (error) {
-    if (unlocked && attempt === generation) {
-      if (!document.hidden) {
-        byId('chain-status').textContent = state ? 'Waiting for updated balance' : 'Sync unavailable';
-        notice(errorMessage(error), true);
-      }
-    }
+    if (unlocked && attempt === generation) syncError = errorMessage(error);
   } finally {
     if (attempt === generation) {
       scanning = false;
-      refreshButton.disabled = false;
+      renderSync();
     }
   }
+}
+
+function finishWatch() {
+  watching = false;
+  clearTimeout(watchDelay);
+  watchDelay = undefined;
 }
 
 function watchVisible(immediate = false) {
   if (!unlocked || document.hidden) {
     stopWatching?.();
     stopWatching = undefined;
+    finishWatch();
+    if (unlocked) renderSync();
   } else if (!stopWatching) {
+    const attempt = generation;
     stopWatching = wallet.watchWallet({
       immediate,
-      onSnapshot: renderSnapshot,
-      onError: () => { byId('chain-status').textContent = state ? 'Waiting for updated balance' : 'Sync unavailable'; }
+      onStart: () => {
+        if (attempt !== generation) return;
+        watching = true;
+        if (verified()) watchDelay = setTimeout(() => {
+          watchDelay = undefined;
+          renderSync();
+        }, 400);
+        renderSync();
+      },
+      onSnapshot: snapshot => {
+        if (attempt !== generation) return;
+        finishWatch();
+        renderSnapshot(snapshot);
+      },
+      onError: error => {
+        if (attempt !== generation) return;
+        finishWatch();
+        syncError = errorMessage(error);
+        renderSync();
+      }
     });
   }
 }
 
 function renderSnapshot(snapshot) {
+  if (!snapshot.cached) {
+    syncError = undefined;
+    lastSyncAt = Date.now();
+  } else lastSyncAt = snapshot.cachedAt;
   state = snapshot;
-  synced = true;
   firstReceiveAddress = undefined;
-  for (const id of ['receive', 'guide-receive', 'send']) byId(id).disabled = false;
-  byId('open-faucet').disabled = !snapshot.address;
-  const chainStatus = byId('chain-status');
-  chainStatus.textContent = `${state.live ? 'Live' : 'Auto-refresh'} · Block ${sats(state.height)}`;
-  chainStatus.title = state.live ? 'Updates from SHRINCSnet Electrum subscriptions' : 'Checks for new payments every 30 seconds';
-  renderDashboard(snapshot);
+  renderDashboard(snapshot, unlocked);
   renderCoinControl(snapshot);
-  renderShowcase(snapshot);
-  updateReceive?.();
+  if (unlocked) renderShowcase(snapshot);
+  renderSync();
   updateFaucet?.();
 }
 
-function needsSync() {
-  if (!synced) throw new Error('Refresh your balance first to confirm the network and discover your address history.');
+function verified() {
+  return unlocked && state && !state.cached && !syncError;
+}
+
+function paymentReady() {
+  return verified() && !scanning && !watching;
+}
+
+function watchReceiveAddress(address) {
+  if (!unlocked || !(address === firstReceiveAddress || !state?.cached && state?.watched.some(row => row.address === address))) return false;
+  wallet.watchAddress(address);
+  return true;
+}
+
+function showPaymentReadiness(body, ...controls) {
+  const row = el('div', '', 'payment-sync');
+  const message = el('p', '', 'fine');
+  message.setAttribute('role', 'status');
+  const retry = button('Retry sync', refresh, 'secondary');
+  row.append(message, retry);
+  updatePaymentControls = () => {
+    if (!body.isConnected) return;
+    const ready = paymentReady();
+    const failed = syncError && !scanning && !watching;
+    for (const control of controls) control.disabled = !ready || busy?.node === control;
+    message.textContent = verified() ? '' : failed ? 'Balance update failed.' : 'Waiting for the balance to update.';
+    retry.hidden = !failed;
+    row.hidden = verified();
+  };
+  body.prepend(row);
+  updatePaymentControls();
 }
 
 function faucetDialog() {
@@ -360,7 +484,7 @@ function faucetDialog() {
     fallback.hidden = !current;
     if (current) fallback.href = wallet.faucetUrl(current);
     else fallback.removeAttribute('href');
-    options.disabled = request.disabled = !current || !limits;
+    options.disabled = request.disabled = !current || !limits || !unlocked;
   }
 
   const request = el('button', 'Request test coins', 'primary');
@@ -382,6 +506,9 @@ function faucetDialog() {
         claiming = true;
         options.disabled = true;
         fallback.removeAttribute('href');
+        await wallet.verifyFaucetAddress(requestedAddress);
+        if (requestedAddress !== activeReceiveAddress())
+          throw new Error('Review your current receiving address before requesting test coins.');
         const txid = await claimTestCoins(requestedAddress, value);
         const explorer = el('a', 'View transaction');
         explorer.href = wallet.explorerTx(txid);
@@ -392,7 +519,7 @@ function faucetDialog() {
         fallback.hidden = true;
         form.remove();
         placeToast();
-        wallet.watchAddress(requestedAddress);
+        watchReceiveAddress(requestedAddress);
       } catch (error) {
         claimError.textContent = errorMessage(error);
         claimError.hidden = false;
@@ -425,21 +552,29 @@ function faucetDialog() {
   });
 }
 
-async function receiveDialog() {
+function receiveDialog() {
   const box = el('div', '', 'fields');
   const qr = el('div', '', 'qr');
   qr.setAttribute('role', 'img');
   qr.setAttribute('aria-label', 'QR code for the SHRINCSnet test wallet address');
   const address = el('div', '', 'address');
-  let current = synced ? state.address : firstReceiveAddress ?? await wallet.receiveAddress();
+  let current = activeReceiveAddress();
   if (!current) throw new Error('This wallet has reached the receive address limit. Recover it with a wallet that supports a wider address range.');
+  let fromPreview = Boolean(state?.cached);
+  let watched;
+  let paymentSignature;
+  const attempt = generation;
   const copy = button('Copy address', async () => task(copy, async () => {
     await navigator.clipboard.writeText(current);
     status.textContent = 'Address copied.';
   }, 'Copying…'));
   const next = button('New address', () => task(next, async () => {
-    update(await wallet.nextAddress());
-    if (state) state.address = current;
+    const issued = await wallet.nextAddress();
+    if (attempt !== generation) return;
+    state = { ...state, address: issued };
+    watched = issued;
+    if (box.isConnected) update(issued);
+    updateFaucet?.();
   }, 'Deriving…'));
   const faucet = el('a', 'Open testnet faucet ↗', 'external');
   faucet.target = '_blank';
@@ -449,7 +584,11 @@ async function receiveDialog() {
   const payment = el('p', '', 'notice receive-payment');
   function updatePayment() {
     if (!payment.isConnected) return;
-    next.disabled = !synced;
+    if (fromPreview && (state?.cached || !current) && current !== state?.address) update(state?.address);
+    if (!state?.cached) fromPreview = false;
+    copy.disabled = !current || busy?.node === copy;
+    next.disabled = !paymentReady() || busy?.node === next;
+    if (current && watched !== current && watchReceiveAddress(current)) watched = current;
     const row = state?.watched.find(item => item.address === current);
     const coin = row?.utxos.find(utxo => !utxo.confirmed && utxo.value > 0) ??
       row?.utxos.find(utxo => utxo.confirmed && utxo.value > 0);
@@ -457,10 +596,15 @@ async function receiveDialog() {
       (coin && !coin.confirmed ? { ...coin, delta: coin.value } : undefined) ??
       row?.history.find(tx => tx.confirmed && tx.delta > 0) ??
       (coin ? { ...coin, delta: coin.value } : undefined);
+    const stale = Boolean(state?.cached || syncError);
+    const signature = JSON.stringify([funding, stale, verified()]);
+    if (signature === paymentSignature) return;
+    paymentSignature = signature;
     payment.toggleAttribute('data-funded', !!funding);
     payment.toggleAttribute('data-confirmed', !!funding?.confirmed);
     if (!funding) {
-      payment.textContent = synced
+      payment.textContent = !current ? 'Canopy is checking your current receive address.'
+        : stale ? 'This address is ready. Payment status has yet to update.' : verified()
         ? 'Watching this address for incoming test coins.' : 'Your address is ready. Canopy is still scanning for payments.';
       return;
     }
@@ -468,17 +612,17 @@ async function receiveDialog() {
     link.href = wallet.explorerTx(funding.txid);
     link.target = '_blank';
     link.rel = 'noopener noreferrer';
-    payment.replaceChildren(el('strong', `Received ${sats(funding.delta)} sats`),
+    payment.replaceChildren(el('strong', `${stale ? 'Saved · ' : ''}Received ${sats(funding.delta)} sats`),
       document.createTextNode(funding.confirmed ? ' · Confirmed. ' : ' · Awaiting confirmation. '), link);
   }
   function update(value) {
     current = value;
-    address.textContent = value;
-    qr.replaceChildren(qrSvg(value));
-    faucet.href = wallet.faucetUrl(value);
+    address.textContent = value ?? 'No receive address available.';
+    qr.hidden = faucet.hidden = !value;
+    qr.replaceChildren(...(value ? [qrSvg(value)] : []));
+    if (value) faucet.href = wallet.faucetUrl(value);
+    else faucet.removeAttribute('href');
     status.textContent = '';
-    wallet.watchAddress(value);
-    updatePayment();
   }
   box.append(qr, address, actions(copy, next), faucet, status, payment);
   update(current);
@@ -488,7 +632,6 @@ async function receiveDialog() {
 }
 
 function sendDialog(initial = {}) {
-  needsSync();
   const form = el('form');
   const defaultSelection = coinSelection();
   let selectedOutpoints = Object.hasOwn(initial, 'selectedOutpoints') ? initial.selectedOutpoints : defaultSelection.selectedOutpoints;
@@ -533,7 +676,7 @@ function sendDialog(initial = {}) {
   amount.disabled = max.checked;
   form.append(field('Recipient address', destination), field('Amount in sats', amount), maxField,
     selectionField, pendingField, field('Fee rate in sat/vB', rate), field('Signing method', mode));
-  submit(form, 'Review transaction', async () => {
+  const review = submit(form, 'Review transaction', async () => {
     const entered = destination.value.trim();
     const address = entered === entered.toUpperCase() ? entered.toLowerCase() : entered;
     const values = { address, amount: max.checked ? 0 : amount.valueAsNumber, rate: rate.valueAsNumber,
@@ -541,6 +684,13 @@ function sendDialog(initial = {}) {
     reviewDialog(values, await wallet.quote(values));
   }, 'Estimating fees…');
   modal('Send test coins', el('p', 'Either signature can spend this input. SHRINCS signatures take more space and cost more in fees.', 'fine'), form);
+  showPaymentReadiness(form, review);
+  const updateReadiness = updatePaymentControls;
+  updatePaymentControls = () => {
+    if (!form.isConnected) return;
+    updateSelection();
+    updateReadiness();
+  };
 }
 
 function reviewDialog(values, quote) {
@@ -580,6 +730,7 @@ function reviewDialog(values, quote) {
   body.append(el('div', values.address, 'address'), details, inputs, actions(button('Edit payment', () => sendDialog(values)), sign), psbtTools);
   paymentOpen = true;
   modal('Review transaction', body);
+  showPaymentReadiness(body, sign, exportDraft);
 }
 
 function importPsbtDialog(values, quote) {
@@ -594,6 +745,7 @@ function importPsbtDialog(values, quote) {
   }, 'Verifying locally…');
   form.append(actions(button('Back to review', () => reviewDialog(values, quote)), accept));
   modal('Import signed PSBT', form);
+  showPaymentReadiness(form, accept);
 }
 
 function downloadText(text, name) {
@@ -636,11 +788,17 @@ function signedDialog(signed, values, quote) {
     actions(upload, exportHex, exportPsbt, inspect)
   );
   modal('Transaction signed', body);
+  showPaymentReadiness(body, upload);
 }
 
 function settingsDialog() {
   const rows = [];
-  const profile = wallet.activeProfile();
+  if (profile && !unlocked) {
+    const status = el('p', 'Opening wallet settings…', 'fine');
+    status.setAttribute('role', 'status');
+    modal('Wallet settings', status);
+    return;
+  }
   if (unlocked) {
     const backup = button('Show recovery phrase', () => task(backup, async () => {
       modal('Recovery phrase', el('p', 'Keep these words private and save the profile with them. Both are needed to recover these addresses.'),
@@ -652,7 +810,7 @@ function settingsDialog() {
       lockedView();
     }));
     const watch = button('Export watch-only descriptors', () => task(watch, async () => {
-      if (profile === 'v2' && !synced) throw new Error('Wait for address discovery to finish before exporting the watched range.');
+      if (profile === 'v2' && !verified()) throw new Error('Wait for address discovery to finish before exporting the watched range.');
       const descriptors = await wallet.watchDescriptors();
       const save = button('Download descriptors', () => {
         downloadText(descriptors.receiveDescriptor + '\n' + descriptors.changeDescriptor, 'canopy-watch-only.txt');
@@ -688,21 +846,39 @@ function settingsDialog() {
   modal('Wallet settings', ...heading, el('p', storageInfo, 'fine'), actions(...rows));
 }
 
-function switchProfileDialog(profile) {
-  const target = profile === 'v1' ? 'v2' : 'v1';
+function switchProfileDialog(currentProfile) {
+  const target = currentProfile === 'v1' ? 'v2' : 'v1';
   const title = 'Open Canopy ' + target;
-  const open = button(title, () => task(open, async () => {
+  const open = button(title, () => task(open, async release => {
+    let attempt = ++generation;
+    const previous = state;
+    const previousTime = lastSyncAt;
+    stopWatching?.();
+    stopWatching = undefined;
+    scanning = false;
+    finishWatch();
     try {
-      await wallet.switchProfile(target);
+      await wallet.switchProfile(target, snapshot => {
+        if (attempt !== generation) return;
+        lockedView();
+        attempt = generation;
+        showPreview(snapshot, release);
+      });
     } catch (error) {
-      stopWatching?.();
-      stopWatching = undefined;
-      if (wallet.activeProfile()) watchVisible(true);
-      else lockedView();
+      const restored = wallet.activeProfile();
+      if (restored !== profile || !restored) {
+        if (dialog.open) dialog.close();
+        lockedView();
+        if (restored) {
+          unlocked = true;
+          showDashboard(restored);
+          if (previous) renderSnapshot({ ...previous, cached: true, cachedAt: previousTime });
+        }
+      }
+      if (restored) watchVisible(true);
       throw error;
     }
-    lockedView();
-    dashboard();
+    if (attempt === generation) dashboard();
   }, 'Opening wallet…'), 'primary');
   modal('Switch wallet profile', el('p', wallet.walletProfiles[target], 'profile-label'),
     el('p', 'This profile uses the same recovery words with a separate set of addresses and balance. You can switch back in Settings.'),
@@ -723,8 +899,8 @@ dialog.addEventListener('cancel', event => {
   close.click();
 });
 dialog.addEventListener('close', () => {
-  updateReceive = undefined;
-  updateFaucet = undefined;
+  if (dialog.open) return;
+  updateReceive = updateFaucet = updatePaymentControls = undefined;
   content.replaceChildren();
 });
 document.addEventListener('visibilitychange', () => watchVisible(true));
@@ -737,9 +913,7 @@ byId('restore').addEventListener('click', restoreDialog);
 byId('unlock').addEventListener('click', () => {
   if (saved === 'password') return unlockDialog();
   const reopen = byId('unlock');
-  return task(reopen, async () => {
-    showOpenedWallet(await wallet.reopen());
-  }, 'Opening test wallet…');
+  return task(reopen, release => reopenWallet(wallet.reopen, release), 'Opening test wallet…');
 });
 byId('refresh').addEventListener('click', refresh);
 byId('open-faucet').addEventListener('click', faucetDialog);
@@ -758,14 +932,21 @@ for (const id of ['receive', 'guide-receive', 'send']) {
 const setupButtons = ['create', 'restore', 'unlock'].map(byId);
 for (const node of setupButtons) node.disabled = true;
 try {
-  const initial = await wallet.init();
+  const initial = await wallet.init(showPreview);
   saved = initial.saved;
   if (initial.reopened) showOpenedWallet(initial);
-  else lockedView();
+  else {
+    if (profile && dialog.open) dialog.close();
+    lockedView();
+  }
   if (initial.error) notice(errorMessage(initial.error), true);
   if (initial.storageUnavailable) byId('startup').textContent = 'Browser storage is unavailable. Test wallets will close when you reload.';
   for (const node of setupButtons) node.disabled = false;
 } catch (error) {
+  if (profile && !unlocked) {
+    if (dialog.open) dialog.close();
+    lockedView();
+  }
   byId('startup').textContent = 'Reload the page to try starting the wallet again.';
   notice(errorMessage(error), true);
 }

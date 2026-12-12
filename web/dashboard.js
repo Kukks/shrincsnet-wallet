@@ -7,6 +7,7 @@ const toast = byId('payment-toast');
 const openedDialogs = [];
 let walletId;
 let historySignature;
+let historyCanInspect;
 let firstScanAt;
 let toastTimer;
 let lastPayment;
@@ -40,10 +41,11 @@ function renderBalance(snapshot) {
   byId('guide-faucet').hidden = !!(confirmed || unconfirmed || reserved || snapshot.coins?.length);
 }
 
-function transactionRow(tx) {
+function transactionRow(tx, canInspect) {
   const row = node('li');
   const item = node('button', '', 'activity-row');
   item.type = 'button';
+  item.disabled = !canInspect;
   item.dataset.txid = tx.txid;
   const direction = tx.delta == null ? 'Transaction' : tx.delta < 0 ? 'Sent' : tx.delta > 0 ? 'Received' : 'Wallet transfer';
   const icon = node('span', tx.delta > 0 ? '↓' : tx.delta < 0 ? '↑' : '↔', 'activity-icon');
@@ -66,15 +68,22 @@ function transactionRow(tx) {
   return row;
 }
 
-function renderHistory(activity) {
+function renderHistory(activity, canInspect) {
   const key = JSON.stringify(activity);
-  if (key === historySignature) return;
+  if (key === historySignature) {
+    if (historyCanInspect !== canInspect) {
+      for (const item of byId('activity-list').querySelectorAll('button')) item.disabled = !canInspect;
+      historyCanInspect = canInspect;
+    }
+    return;
+  }
   historySignature = key;
+  historyCanInspect = canInspect;
   let pending = 0;
   const rows = document.createDocumentFragment();
   for (const tx of activity) {
     if (!tx.confirmed) pending++;
-    rows.append(transactionRow(tx));
+    rows.append(transactionRow(tx, canInspect));
   }
   const list = byId('activity-list');
   const focused = list.contains(document.activeElement) ? document.activeElement.dataset.txid : undefined;
@@ -149,7 +158,7 @@ function checkPayments(snapshot) {
   if (initial) {
     resetDashboardState();
     walletId = snapshot.id;
-    firstScanAt = Date.now() / 1000;
+    firstScanAt = (snapshot.cachedAt ?? Date.now()) / 1000;
   }
   const receive = new Set();
   for (const row of snapshot.watched) {
@@ -161,7 +170,7 @@ function checkPayments(snapshot) {
   for (const tx of snapshot.activity) {
     const previous = seen.get(tx.txid);
     const incoming = tx.delta > 0 && !tx.outgoing && receive.has(tx.txid);
-    if ((!initial || snapshot.freshWallet) && incoming) {
+    if (!snapshot.cached && (!initial || snapshot.freshWallet) && incoming) {
       if (!tx.confirmed && !previous?.pending && !previous?.confirmed) receipts.push(tx);
       if (tx.confirmed && !previous?.confirmed &&
           (previous?.pending || (!previous && (!tx.time || tx.time >= firstScanAt - 300)))) receipts.push(tx);
@@ -198,8 +207,8 @@ export function resetDashboard() {
   byId('activity-empty').textContent = 'Syncing transactions…';
 }
 
-export function renderDashboard(snapshot) {
+export function renderDashboard(snapshot, canInspect = !snapshot.cached) {
   renderBalance(snapshot);
-  renderHistory(snapshot.activity);
+  renderHistory(snapshot.activity, canInspect);
   checkPayments(snapshot);
 }

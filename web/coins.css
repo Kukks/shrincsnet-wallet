@@ -46,6 +46,7 @@
 
 .coin-picker { width: min(660px, calc(100% - 24px)); }
 .coin-picker .modal-head { margin: 0 0 12px; }
+.coin-source { margin-inline-start: auto; text-align: end; }
 .coin-picker-plot {
   padding: 14px 16px;
   border: 1px solid #cadccf;

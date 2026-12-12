@@ -95,3 +95,52 @@ test("validates the custom chain and parses address, fees and raw output data", 
     globalThis.WebSocket = originalWebSocket;
   }
 });
+
+test("HTTP fallback cancels sibling requests on failure and can retry on the same scanner", async () => {
+  const { openWalletScanner } = await import("../web/network.js?http-fallback");
+  const originalFetch = globalThis.fetch;
+  const originalWebSocket = globalThis.WebSocket;
+  const empty = { tx_count: 0, funded_txo_sum: 0, spent_txo_sum: 0 };
+  const chain = new Map([
+    ["/block-height/0", GENESIS],
+    ["/block-height/1850", HASHCOVER_BLOCK],
+    ["/blocks/tip/hash", tip],
+    ["/block/" + tip, JSON.stringify({ id: tip, height: HASHCOVER_HEIGHT })],
+    ["/v1/p2mr/tripwire", JSON.stringify({ supported: true, active: true, tripped: false })]
+  ]);
+  let requests = 0;
+  let cancelled = 0;
+  let outage = true;
+  globalThis.WebSocket = class {
+    constructor() { throw new Error("Electrum is offline"); }
+  };
+  globalThis.fetch = async (url, { signal }) => {
+    const path = url.slice(API.length);
+    if (chain.has(path)) return new Response(chain.get(path));
+    assert.equal(path, "/address/" + address);
+    if (!outage) return new Response(JSON.stringify({ address, chain_stats: empty, mempool_stats: empty }));
+    if (++requests === 1) return new Response(null, { status: 429 });
+    return new Promise((_, reject) => {
+      signal.addEventListener("abort", () => {
+        cancelled++;
+        reject(signal.reason);
+      }, { once: true });
+    });
+  };
+  try {
+    const scanner = await openWalletScanner();
+    assert.equal(scanner.live, false);
+    await assert.rejects(scanner.scan(Array(40).fill(address)), /rate limiting/);
+    const dispatched = requests;
+    assert.ok(dispatched > 1 && dispatched < 40);
+    assert.equal(cancelled, dispatched - 1);
+    await new Promise(resolve => setTimeout(resolve, 600));
+    assert.equal(requests, dispatched);
+    outage = false;
+    const [row] = await scanner.scan([address]);
+    assert.equal(row.balance, 0);
+  } finally {
+    globalThis.fetch = originalFetch;
+    globalThis.WebSocket = originalWebSocket;
+  }
+});

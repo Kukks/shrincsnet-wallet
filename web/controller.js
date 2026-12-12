@@ -3,6 +3,7 @@ import * as net from "./network.js";
 import * as vault from "./vault.js";
 import * as demoVault from "./demo-vault.js";
 import { createAddressCache, clearAddressCache } from "./address-cache.js";
+import { createSnapshotCache, clearSnapshotCache } from "./snapshot-cache.js";
 
 export const { explorerTx, faucetUrl } = net;
 
@@ -26,11 +27,12 @@ let savedVault;
 
 function unlocked() {
   if (!session) throw new Error("Unlock the wallet first.");
+  current(session);
   return session;
 }
 
 function current(wallet) {
-  if (session !== wallet) throw new Error("The wallet session changed. Try again after unlocking.");
+  if (session !== wallet || wallet.switching) throw new Error("The wallet session changed. Try again after unlocking.");
 }
 
 function cursorKey(id) {
@@ -105,17 +107,73 @@ function bindAddressCache(wallet) {
     ? createAddressCache(wallet.words, wallet.id, savedVault.id) : undefined;
 }
 
+function displayPreview(snapshot, record) {
+  if (!snapshot) return;
+  const [receiveIndex, changeIndex] = readCursors(snapshot.id);
+  const currentReceive = snapshot.receiveIndex === receiveIndex;
+  const currentChange = snapshot.changeIndex === changeIndex;
+  return {
+    ...snapshot, address: currentReceive ? snapshot.address : null,
+    watched: currentReceive && currentChange ? snapshot.watched : snapshot.watched.map(row => {
+      if (row.used || (row.branch === 0 ? currentReceive : currentChange)) return row;
+      const active = row.branch === 0 ? receiveIndex : changeIndex;
+      return { ...row, current: false, phase: row.index < active ? "issued" : "lookahead" };
+    }),
+    cached: true, freshWallet: false, live: false, saved: record.mode
+  };
+}
+
+export function cachedSnapshot() {
+  if (session && !session.switching) return displayPreview(session.preview, savedVault);
+}
+
+async function openSigner(op, backup, profile, valid, onPreview) {
+  const record = backup?.record;
+  const cache = record?.id ? createSnapshotCache(backup.words, profile, record.id) : undefined;
+  async function readPreview() {
+    let preview;
+    try {
+      const snapshot = await cache?.read();
+      if (snapshot?.profile === profile && valid()) preview = displayPreview(snapshot, record);
+    } catch {
+      return;
+    }
+    if (preview) onPreview?.(preview);
+    return preview;
+  }
+  try {
+    const [result, preview] = await Promise.all([
+      invoke(backup ? { op, words: backup.words, profile } : { op, profile }),
+      readPreview()
+    ]);
+    return { result, cache, preview: preview?.id === result.id ? preview : undefined };
+  } catch (error) {
+    cache?.close();
+    throw error;
+  }
+}
+
+function closeSession(wallet) {
+  wallet.watcher?.stop();
+  stopScanner(wallet);
+  wallet.cache?.close();
+  wallet.snapshotCache?.close();
+  wallet.words = "";
+  wallet.preview = undefined;
+}
+
 function lifecycle(operation) {
   const run = transition.then(operation);
   transition = run.catch(() => {});
   return run;
 }
 
-async function open(op, getBackup, persist = false) {
+async function open(op, getBackup, persist = false, onPreview) {
   if (session || opening) throw new Error("Lock the current wallet first.");
   opening = true;
   const token = ++epoch;
   return lifecycle(async () => {
+    let cache;
     try {
       if (persist && vault.exists()) throw new Error("Unlock the saved test wallet before creating another.");
       const backup = getBackup ? await getBackup() : undefined;
@@ -125,7 +183,9 @@ async function open(op, getBackup, persist = false) {
       const profileWarning = preferred !== null && !recognized
         ? "The last-viewed profile could not be read. Opened the saved profile instead." : undefined;
       if (token !== epoch) throw new Error("Wallet opening cancelled.");
-      const result = await invoke(backup ? { op, words: backup.words, profile } : { op, profile });
+      const opened = await openSigner(op, backup, profile, () => token === epoch, onPreview);
+      const { result, preview } = opened;
+      cache = opened.cache;
       if (token !== epoch) throw new Error("Wallet opening cancelled.");
       const next = newSession(result, backup?.words ?? result.words, profile, op === "create");
       if (backup?.record) savedVault = backup.record;
@@ -142,9 +202,13 @@ async function open(op, getBackup, persist = false) {
       }
       if (token !== epoch) throw new Error("Wallet opening cancelled.");
       bindAddressCache(next);
+      next.snapshotCache = cache ?? (savedVault?.id
+        ? createSnapshotCache(next.words, profile, savedVault.id) : undefined);
+      next.preview = preview;
       session = next;
       return { id: result.id, profile, saved: savedVault?.mode ?? null, storageUnavailable, profileWarning };
     } catch (error) {
+      cache?.close();
       await invoke({ op: "lock" }).catch(() => {});
       throw error;
     } finally {
@@ -153,7 +217,7 @@ async function open(op, getBackup, persist = false) {
   });
 }
 
-export async function init() {
+export async function init(onPreview) {
   if (vault.exists()) {
     savedVault = { id: vault.identity(), mode: "password", legacy: true };
     return { saved: "password" };
@@ -171,7 +235,7 @@ export async function init() {
   }
   if (savedVault?.mode === "demo") {
     try {
-      return { ...await reopen(), reopened: true };
+      return { ...await reopen(onPreview), reopened: true };
     } catch (error) {
       return { saved: "demo", error };
     }
@@ -197,16 +261,16 @@ async function loadDemo(mode, password) {
   return unpackBackup(payload, { id: record.id, mode });
 }
 
-export function reopen() {
-  return open("restore", () => loadDemo("demo"));
+export function reopen(onPreview) {
+  return open("restore", () => loadDemo("demo"), false, onPreview);
 }
 
-export function unlock(password) {
+export function unlock(password, onPreview) {
   return open("restore", async () => {
     if (!vault.exists()) return loadDemo("password", password);
     const { id, payload } = await vault.loadRecord(password);
     return unpackBackup(payload, { id, mode: "password", legacy: true });
-  });
+  }, false, onPreview);
 }
 
 export function save(password) {
@@ -223,39 +287,49 @@ export function save(password) {
       savedVault = { id, mode: "password", legacy: true };
     }
     forgetProfile(previous);
-    if (previous?.id) clearAddressCache(previous.id);
-    bindAddressCache(wallet);
+    wallet.snapshotCache?.close();
+    if (previous?.id) {
+      clearAddressCache(previous.id);
+      clearSnapshotCache(previous.id);
+    }
     current(wallet);
+    bindAddressCache(wallet);
+    wallet.snapshotCache = createSnapshotCache(wallet.words, wallet.profile, savedVault.id);
+    if (wallet.latestSnapshot) void wallet.snapshotCache.write(wallet.latestSnapshot);
     return { saved: savedVault.mode };
   });
 }
 
-export function switchProfile(profile) {
+export function switchProfile(profile, onPreview) {
   const wallet = unlocked();
   return lifecycle(async () => {
     current(wallet);
     profileName(profile);
     if (profile === wallet.profile) return;
     if (wallet.busy || wallet.signed || wallet.plan) throw new Error("Finish the current payment before switching profiles.");
-    wallet.busy = true;
+    const token = epoch;
+    wallet.switching = true;
     wallet.watcher?.stop();
     stopScanner(wallet);
     let replaced = false;
+    let cache;
     try {
-      await wallet.syncing?.catch(() => {});
-      current(wallet);
-      const result = await invoke({ op: "restore", words: wallet.words, profile });
+      const backup = { words: wallet.words, record: savedVault };
       replaced = true;
-      current(wallet);
-      const next = newSession(result, wallet.words, profile);
+      const opened = await openSigner("restore", backup, profile, () => token === epoch, onPreview);
+      cache = opened.cache;
+      if (token !== epoch) throw new Error("The wallet session changed. Try again after unlocking.");
+      const next = newSession(opened.result, wallet.words, profile);
       if (next.id === wallet.id) throw new Error("Wallet profiles must have different fingerprints.");
       if (savedVault?.id) localStorage.setItem(profileKey(savedVault.id), profile);
       bindAddressCache(next);
+      next.snapshotCache = cache;
+      next.preview = opened.preview;
       session = next;
-      wallet.cache?.close();
-      wallet.words = "";
+      closeSession(wallet);
     } catch (error) {
-      if (replaced && session === wallet) {
+      cache?.close();
+      if (replaced && token === epoch) {
         try {
           await invoke({ op: "restore", words: wallet.words, profile: wallet.profile });
         } catch {
@@ -264,19 +338,14 @@ export function switchProfile(profile) {
       }
       throw error;
     } finally {
-      wallet.busy = false;
+      wallet.switching = false;
     }
   });
 }
 
 export function lock() {
   ++epoch;
-  if (session) {
-    session.cache?.close();
-    session.words = "";
-    session.watcher?.stop();
-    stopScanner(session);
-  }
+  if (session) closeSession(session);
   session = undefined;
   return lifecycle(() => invoke({ op: "lock" }));
 }
@@ -287,7 +356,11 @@ export async function reset() {
     else if (savedVault) await demoVault.remove(savedVault.id);
     forgetProfile(savedVault);
     session?.cache?.close();
-    if (savedVault?.id) clearAddressCache(savedVault.id);
+    session?.snapshotCache?.close();
+    if (savedVault?.id) {
+      clearAddressCache(savedVault.id);
+      clearSnapshotCache(savedVault.id);
+    }
     savedVault = undefined;
   });
   await lock();
@@ -330,9 +403,7 @@ export async function prepareFreshReceive() {
   const index = cursor(wallet, 0);
   if (index > MAX_ISSUED) return;
   if (!wallet.addresses[0].has(index)) {
-    await Promise.all([net.networkStatus(), deriveAddresses(wallet, 0, index, 1)]);
-  } else {
-    await net.networkStatus();
+    await deriveAddresses(wallet, 0, index, 1);
   }
   current(wallet);
   const address = wallet.addresses[0].get(index);
@@ -371,11 +442,11 @@ function flagChanged(wallet, addresses) {
 
 function scanner(wallet) {
   if (!wallet.scanner) {
-    wallet.abortScanner = new AbortController();
+    const abort = wallet.abortScanner = new AbortController();
     wallet.scanner = net.openWalletScanner({
-      signal: wallet.abortScanner.signal,
+      signal: abort.signal,
       onChange: addresses => {
-        if (session === wallet) flagChanged(wallet, addresses);
+        if (session === wallet && !wallet.switching && !abort.signal.aborted) flagChanged(wallet, addresses);
       }
     });
   }
@@ -383,6 +454,8 @@ function scanner(wallet) {
 }
 
 async function collect(wallet, source, rows, batch, run, onProgress) {
+  current(wallet);
+  run.signal.throwIfAborted();
   const missing = ({ branch, index }) => !wallet.addresses[branch].has(index);
   const pending = wallet.profile === "v2" ? batch.filter(missing) : [];
   const deriving = pending.length;
@@ -434,16 +507,18 @@ async function discover(wallet, source, rows, run, onProgress) {
   }
 }
 
-async function snapshotWallet(wallet, { onProgress, fast }) {
-  const scannerPromise = scanner(wallet);
-  const run = { signal: wallet.abortScanner.signal, scanned: 0, fresh: !fast };
+async function snapshotWallet(wallet, { onProgress, fast, scannerPromise, signal }) {
+  const run = { signal, scanned: 0, fresh: !fast };
   const source = await scannerPromise;
+  signal.throwIfAborted();
   await source.refresh();
   current(wallet);
   run.signal.throwIfAborted();
   const initialCheck = wallet.rows.size === 0;
   const chain = !source.live || !fast || initialCheck
     ? await net.networkStatus({ fresh: !fast || initialCheck }) : null;
+  current(wallet);
+  signal.throwIfAborted();
   const dirty = new Map(wallet.dirty);
   const rows = new Map(wallet.rows);
   const resubscribe = source.live && (wallet.lastScanner !== source || wallet.lastConnection !== source.connection);
@@ -511,7 +586,8 @@ async function snapshotWallet(wallet, { onProgress, fast }) {
   const freshWallet = wallet.fresh && wallet.profile === "v2";
   wallet.fresh = false;
   return {
-    id: wallet.id, height, address, freshWallet, balance: draft.confirmed + draft.pending,
+    id: wallet.id, profile: wallet.profile, height, address, receiveIndex: index, changeIndex, freshWallet,
+    balance: draft.confirmed + draft.pending,
     confirmed: draft.confirmed, pending: draft.pending,
     spendable: watched.reduce((sum, row) => sum + row.spendable, 0),
     mempoolSpendable: watched.reduce((sum, row) => sum + row.unconfirmed, 0),
@@ -526,11 +602,29 @@ export async function sync({ onProgress, fast = false } = {}) {
   const wallet = unlocked();
   if (wallet.syncing) return wallet.syncing;
   if (wallet.busy) throw new Error("Wait for the current payment action to finish.");
-  wallet.syncing = snapshotWallet(wallet, { onProgress, fast }).finally(() => { wallet.syncing = undefined; });
+  const scannerPromise = scanner(wallet);
+  const { signal } = wallet.abortScanner;
+  let abort;
+  const cancelled = new Promise((_, reject) => {
+    abort = () => reject(signal.reason);
+    signal.addEventListener("abort", abort, { once: true });
+  });
+  wallet.syncing = Promise.race([snapshotWallet(wallet, { onProgress, fast, scannerPromise, signal }), cancelled])
+    .then(snapshot => {
+      current(wallet);
+      signal.throwIfAborted();
+      wallet.latestSnapshot = snapshot;
+      wallet.preview = undefined;
+      void wallet.snapshotCache?.write(snapshot);
+      return snapshot;
+    }).finally(() => {
+      signal.removeEventListener("abort", abort);
+      wallet.syncing = undefined;
+    });
   return wallet.syncing;
 }
 
-export function watchWallet({ onSnapshot, onError, immediate = false } = {}) {
+export function watchWallet({ onStart, onSnapshot, onError, immediate = false } = {}) {
   const wallet = unlocked();
   wallet.watcher?.stop();
   let stopped = false;
@@ -556,13 +650,15 @@ export function watchWallet({ onSnapshot, onError, immediate = false } = {}) {
   };
   async function tick() {
     if (stopped || session !== wallet) return;
-    if (wallet.busy) {
+    if (wallet.busy || wallet.syncing) {
       watcher.queue(1200);
       return;
     }
     running = true;
     let updated = false;
     try {
+      onStart?.();
+      if (stopped || session !== wallet) return;
       const snapshot = await sync({ fast: true });
       if (!stopped && session === wallet) {
         onSnapshot?.(snapshot);
@@ -626,26 +722,43 @@ export async function watchDescriptors() {
 export async function receiveAddress() {
   const wallet = unlocked();
   if (!wallet.fresh && !wallet.coins) throw new Error("Sync transaction history first to find a fresh receive address.");
-  await net.networkStatus();
-  current(wallet);
   const index = cursor(wallet, 0);
   if (index > MAX_ISSUED) throw new Error("This wallet has no more receive addresses in its scan range.");
   return storedAddress(wallet, 0, index);
 }
 
+export async function verifyFaucetAddress(address) {
+  const wallet = unlocked();
+  const index = cursor(wallet, 0);
+  if (index > MAX_ISSUED) throw new Error("This wallet has no more receive addresses in its scan range.");
+  await net.networkStatus();
+  current(wallet);
+  const owned = await storedAddress(wallet, 0, index);
+  current(wallet);
+  if (address !== owned || index !== cursor(wallet, 0)) {
+    throw new Error("Review your current receiving address before requesting test coins.");
+  }
+}
+
 export async function nextAddress() {
   const wallet = unlocked();
-  if (!wallet.coins) throw new Error("Wait for transaction history to finish syncing.");
+  if (wallet.syncing || !wallet.coins) throw new Error("Wait for transaction history to finish syncing.");
+  if (wallet.busy) throw new Error("Wait for the current wallet action to finish.");
   const index = cursor(wallet, 0) + 1;
   if (index > wallet.lastUsed[0] + GAP || index > MAX_ISSUED) {
     throw new Error("Receive address limit reached. Sync after receiving a payment before issuing more addresses.");
   }
-  const address = await storedAddress(wallet, 0, index);
-  current(wallet);
-  if (cursor(wallet, 0) >= index) throw new Error("The receive address changed. Refresh the wallet.");
-  cursor(wallet, 0, index);
-  flagChanged(wallet, [address]);
-  return address;
+  wallet.busy = true;
+  try {
+    const address = await storedAddress(wallet, 0, index);
+    current(wallet);
+    if (cursor(wallet, 0) >= index) throw new Error("The receive address changed. Refresh the wallet.");
+    cursor(wallet, 0, index);
+    flagChanged(wallet, [address]);
+    return address;
+  } finally {
+    wallet.busy = false;
+  }
 }
 
 const MAX_INPUTS = 50;
@@ -707,9 +820,8 @@ async function checkInputs(wallet, coins, includeUnconfirmed) {
 
 export async function quote({ address, amount, rate, mode, includeUnconfirmed = false, selectedOutpoints }) {
   const wallet = unlocked();
-  if (wallet.syncing) await wallet.syncing;
-  current(wallet);
-  if (wallet.busy || !wallet.coins) throw new Error("Wait for the wallet to finish syncing or signing.");
+  if (wallet.syncing || !wallet.coins) throw new Error("Wait for the wallet to finish syncing.");
+  if (wallet.busy) throw new Error("Wait for the current payment action to finish.");
   if (!Number.isSafeInteger(amount) || amount < 0 || !Number.isSafeInteger(rate) || rate < 1 || rate > 1000 ||
       !["schnorr", "shrincs"].includes(mode) || typeof includeUnconfirmed !== "boolean" ||
       typeof address !== "string" || !address.startsWith("tb1")) {
@@ -762,8 +874,7 @@ export function importPsbt(psbt) {
 
 async function completePayment(op, psbt) {
   const wallet = unlocked();
-  if (wallet.syncing) await wallet.syncing;
-  current(wallet);
+  if (wallet.syncing) throw new Error("Wait for the wallet to finish syncing.");
   if (wallet.busy || !wallet.plan) throw new Error("Review a fresh transaction quote first.");
   wallet.busy = true;
   const plan = wallet.plan;

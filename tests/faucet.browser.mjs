@@ -347,6 +347,7 @@ try {
   await closeDialog.click();
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.reload();
+  await page.getByText("Live · Block 2,040", { exact: true }).waitFor({ timeout: 240_000 });
   await activity.getByRole("button", { name: /Received, \+50,000,000 sats, Confirmed, Inspect witness/ }).waitFor();
   assert.equal(await toast.isVisible(), false);
   await openFaucet.click();

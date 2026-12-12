@@ -22,13 +22,22 @@
   gap: 10px;
   font-size: 14px;
 }
-.wallet-profile {
-  display: block;
+.wallet-card-meta {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  align-items: baseline;
   margin-top: 4px;
+}
+.wallet-profile, .wallet-sync-detail {
   color: #d3e6dc;
   font-size: 12px;
 }
+.wallet-sync-detail { text-align: end; }
 .wallet-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   border-radius: 20px;
   border: 1px solid #93ada1;
   padding: 4px 8px;
@@ -36,6 +45,18 @@
   color: #f5f8ee;
   font-size: 11px;
 }
+.wallet-status[data-updating]::before {
+  content: "";
+  flex: 0 0 7px;
+  height: 7px;
+  border: 1px solid #f5f8ee88;
+  border-inline-end-color: #f5f8ee;
+  border-radius: 50%;
+  animation: wallet-updating 1s linear infinite;
+}
+.payment-sync { display: flex; justify-content: space-between; align-items: center; gap: 8px; min-height: 34px; }
+.payment-sync .fine { margin: 0; }
+.payment-sync button { flex: 0 0 auto; }
 .dashboard-grid .guide, #coin-control { grid-area: tools; min-width: 0; }
 .guide, .activity {
   border-radius: 20px;
@@ -229,6 +250,8 @@
 .activity-row:hover { background: #eef4ed; }
 .activity-row:focus-visible { outline-offset: -2px; }
 .activity-row[data-pending]:hover { background: #fff8df; }
+.activity-row:disabled { opacity: 1; cursor: default; background: transparent; }
+.activity-row:disabled .activity-witness { visibility: hidden; }
 .activity-row .activity-icon {
   width: 33px;
   height: 33px;
@@ -312,6 +335,7 @@
 }
 .receive-payment[data-confirmed] { border-left-color: #388365; background: #e6f4ec; color: #163d30; }
 .receive-payment[data-funded] a { color: inherit; }
+@keyframes wallet-updating { to { rotate: 360deg; } }
 @keyframes payment-arrived {
   from { opacity: .7; translate: 0 -7px; }
   to { opacity: 1; translate: 0 0; }
@@ -351,5 +375,5 @@
   .activity-row .activity-witness::after { font-size: 18px; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .payment-toast { animation: none; }
+  .payment-toast, .wallet-status[data-updating]::before { animation: none; }
 }

@@ -413,7 +413,14 @@ export async function openWalletScanner({ signal, onChange } = {}) {
         }
         if (open) socket.close(new Error("SHRINCSnet Electrum snapshot could not be reconciled."));
       }
-      return Promise.all(addresses.map(address => scanAddress(address, { signal })));
+      const batch = new AbortController();
+      const batchSignal = signal ? AbortSignal.any([signal, batch.signal]) : batch.signal;
+      try {
+        return await Promise.all(addresses.map(address => scanAddress(address, { signal: batchSignal })));
+      } catch (error) {
+        batch.abort(error);
+        throw error;
+      }
     }
   };
 }
