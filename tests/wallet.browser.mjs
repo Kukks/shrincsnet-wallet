@@ -123,6 +123,11 @@ async function showTree(page, branch, index) {
     .locator('.canopy-full-hex').textContent();
 }
 
+async function waitForActiveProfile(page, profile) {
+  const label = profile === 'v1' ? 'Canopy v1 · Original wallet' : 'Canopy v2 · Per-address SHRINCS';
+  await page.locator('#wallet-profile').and(page.getByText(label, {exact: true})).waitFor();
+}
+
 async function openProfile(page, profile) {
   await page.getByRole('button', {name: 'Settings'}).click();
   await page.getByRole('button', {
@@ -130,7 +135,7 @@ async function openProfile(page, profile) {
   }).click();
   await page.getByRole('button', {name: 'Open Canopy ' + profile, exact: true}).click();
   await page.getByRole('dialog', {name: 'Switch wallet profile'}).waitFor({state: 'hidden'});
-  await page.locator('#wallet-profile').filter({hasText: new RegExp('^Canopy ' + profile + ' ·')}).waitFor();
+  await waitForActiveProfile(page, profile);
 }
 
 try {
@@ -154,7 +159,7 @@ try {
   }
   await create.click();
   await page.getByRole('heading', {name: 'Wallet overview'}).waitFor();
-  await page.getByText('Canopy v2 · Per-address SHRINCS', {exact: true}).waitFor();
+  await waitForActiveProfile(page, 'v2');
   if (process.env.CANOPY_SHOTS) {
     await page.screenshot({path: join(process.env.CANOPY_SHOTS, 'canopy-one-click.png'), fullPage: true});
   }
@@ -194,7 +199,7 @@ try {
   await page.getByRole('button', {name: 'Close dialog'}).click();
   await page.reload();
   await page.getByRole('heading', {name: 'Wallet overview'}).waitFor();
-  await page.getByText('Canopy v2 · Per-address SHRINCS', {exact: true}).waitFor();
+  await waitForActiveProfile(page, 'v2');
   await page.getByText('120,000', {exact: true}).waitFor({timeout: coldDiscoveryTimeout});
   assert.equal(await toast.isVisible(), false);
   assert.equal(await page.getByRole('button', {name: 'Unlock wallet'}).isVisible(), false);
@@ -227,7 +232,7 @@ try {
   await page.getByLabel('Wallet password').fill(password);
   await page.getByRole('button', {name: 'Unlock', exact: true}).click();
   await page.getByText('120,000', {exact: true}).waitFor({timeout: coldDiscoveryTimeout});
-  await page.getByText('Canopy v2 · Per-address SHRINCS', {exact: true}).waitFor();
+  await waitForActiveProfile(page, 'v2');
   const keys = [];
   for (const [branch, index] of [[0, 0], [0, 1], [1, 0]]) keys.push(await showTree(page, branch, index));
   assert.equal(new Set(keys).size, 3);
@@ -379,16 +384,15 @@ try {
   }, legacyVector.mnemonic);
   assert.deepEqual(initialSave, ['fulfilled', 'rejected']);
   await recovered.reload();
-  await recovered.getByText('Canopy v1 · Original wallet', {exact: true}).waitFor();
+  await waitForActiveProfile(recovered, 'v1');
   await recovered.getByText('120,000', {exact: true}).waitFor();
   await recovered.locator('#canopy-addresses').getByRole('button', {name: 'Receive / 0 ' + originalAddress}).waitFor();
   assert.equal(await showTree(recovered, 0, 0), legacyVector.outputs[0].shrincsScript.slice(-98, -2));
   const originalTree = recovered.locator('#canopy-tree');
   await originalTree.getByRole('tabpanel').getByText('Address tag · 32 B', {exact: true}).waitFor();
   await openProfile(recovered, 'v2');
-  await recovered.getByText('Canopy v2 · Per-address SHRINCS', {exact: true}).waitFor();
   await recovered.reload();
-  await recovered.getByText('Canopy v2 · Per-address SHRINCS', {exact: true}).waitFor();
+  await waitForActiveProfile(recovered, 'v2');
   await recovered.getByText('Auto-refresh · Block 2,000', {exact: true}).waitFor({timeout: coldDiscoveryTimeout});
   assert.equal(await recovered.locator('#balance').textContent(), '0');
   assert.equal(await recovered.locator('#canopy-addresses').getByRole('button', {name: 'Receive / 0 ' + originalAddress}).count(), 0);
@@ -426,7 +430,7 @@ try {
   await legacy.getByLabel('Wallet password').fill(password);
   await legacy.getByRole('button', {name: 'Unlock', exact: true}).click();
   await legacy.getByRole('heading', {name: 'Wallet overview'}).waitFor();
-  await legacy.getByText('Canopy v1 · Original wallet', {exact: true}).waitFor();
+  await waitForActiveProfile(legacy, 'v1');
   await legacy.getByText('120,000', {exact: true}).waitFor();
   await legacy.locator('#canopy-addresses').getByRole('button', {name: 'Receive / 0 ' + originalAddress}).waitFor();
   await legacy.close();
