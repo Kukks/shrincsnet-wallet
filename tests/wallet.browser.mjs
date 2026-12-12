@@ -32,6 +32,7 @@ let funding;
 let broadcast = 0;
 const budget = 120_000;
 const tip = 'f'.repeat(64);
+const faucetUrl = address => 'https://faucet.shrincsnet.com/?address=' + address;
 
 function fundingOutput(address) {
   const alphabet = 'qpzry9x8gf2tvdw0s3jn54khce6mua7l';
@@ -47,6 +48,8 @@ function fundingOutput(address) {
 }
 
 async function mockExplorer(page) {
+  await page.context().route('https://mcp.shrincsnet.com/**', route => route.abort());
+  await page.context().route('https://faucet.shrincsnet.com/**', route => route.abort());
   await page.routeWebSocket('wss://shrincsnet.com/electrum-websocket', ws => ws.close());
   await page.route('https://mempool.shrincsnet.com/api/**', async route => {
     const { pathname } = new URL(route.request().url());
@@ -166,6 +169,7 @@ try {
   await page.getByText('120,000', {exact: true}).waitFor();
   await page.reload();
   await page.getByRole('button', {name: 'Unlock wallet'}).click();
+  assert.equal(await page.getByRole('button', {name: 'Faucet', exact: true}).isVisible(), false);
   await page.getByLabel('Wallet password').fill(password);
   await page.getByRole('button', {name: 'Unlock', exact: true}).click();
   await page.getByText('120,000', {exact: true}).waitFor();
@@ -181,10 +185,18 @@ try {
   const callerAddress = await page.locator('#wallet-dialog .address').textContent();
   assert.match(callerAddress, /^tb1z/);
   assert.notEqual(callerAddress, funding.address);
-  assert.ok((await page.getByRole('link', {name: /Open testnet faucet/}).getAttribute('href')).endsWith(callerAddress));
+  const receiveFaucet = page.getByRole('link', {name: /Open testnet faucet/});
+  assert.equal(await receiveFaucet.getAttribute('href'), faucetUrl(callerAddress));
   await page.getByRole('button', {name: 'New address'}).click();
   await page.waitForFunction(old => document.querySelector('#wallet-dialog .address')?.textContent !== old, callerAddress);
   const destination = await page.locator('#wallet-dialog .address').textContent();
+  assert.equal(await receiveFaucet.getAttribute('href'), faucetUrl(destination));
+  await page.getByRole('button', {name: 'Close dialog'}).click();
+  await page.getByRole('button', {name: 'Faucet', exact: true}).click();
+  const fallback = page.getByRole('link', {name: 'Open SHRINCSnet faucet', exact: true});
+  assert.equal(await fallback.getAttribute('href'), faucetUrl(destination));
+  await page.getByText('Canopy couldn’t reach the faucet. Try opening the faucet page.', {exact: true}).waitFor();
+  assert.equal(await page.getByRole('button', {name: 'Request test coins', exact: true}).isVisible(), false);
   await page.getByRole('button', {name: 'Close dialog'}).click();
   if (process.env.CANOPY_SHOTS) {
     await page.screenshot({path: join(process.env.CANOPY_SHOTS, 'canopy-wallet-test.png'), fullPage: true});

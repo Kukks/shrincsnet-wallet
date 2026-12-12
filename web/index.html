@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light">
   <meta name="description" content="Canopy is an experimental self-custody wallet for SHRINCSnet test coins.">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'self' https://mempool.shrincsnet.com wss://shrincsnet.com; worker-src 'self'; script-src 'self' 'wasm-unsafe-eval'; form-action 'none'; base-uri 'none'; object-src 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'self' https://mempool.shrincsnet.com wss://shrincsnet.com https://mcp.shrincsnet.com; worker-src 'self'; script-src 'self' 'wasm-unsafe-eval'; form-action 'none'; base-uri 'none'; object-src 'none'">
   <meta name="referrer" content="no-referrer">
   <title>Canopy Wallet</title>
   <link rel="icon" href="./assets/canopy.svg" type="image/svg+xml">
@@ -61,14 +61,18 @@
             </dl>
             <p id="balance-outgoing" hidden></p>
           </details>
-          <div class="wallet-actions"><button type="button" id="receive" class="inverse">Receive</button><button type="button" id="send" class="outline">Send test coins</button></div>
+          <div class="wallet-actions">
+            <button type="button" id="receive" class="inverse">Receive</button>
+            <button type="button" id="send" class="outline">Send test coins</button>
+            <button type="button" id="open-faucet" class="outline wallet-faucet" disabled>Faucet</button>
+          </div>
         </div>
         <section class="activity" aria-labelledby="activity-title" id="activity">
           <div class="activity-head"><div><h2 id="activity-title">Activity</h2><span id="activity-pending" hidden></span></div><a href="https://mempool.shrincsnet.com/" target="_blank" rel="noopener noreferrer">Network explorer ↗</a></div>
           <p id="activity-empty" class="empty">Syncing transactions…</p>
           <ul id="activity-list"></ul>
         </section>
-        <aside class="guide" id="guide-faucet"><h2>Get test coins</h2><p>Copy a receiving address and use the SHRINCSnet faucet to fund it with test coins.</p><button id="guide-receive" class="link-button" type="button">Open receiving address <span aria-hidden="true">→</span></button></aside>
+        <aside class="guide" id="guide-faucet"><h2>Get test coins</h2><p>Use Faucet in your balance card to send free SHRINCSnet test coins to your receiving address.</p><button id="guide-receive" class="link-button" type="button">Open receiving address <span aria-hidden="true">→</span></button></aside>
         <aside id="coin-control" aria-labelledby="coin-control-title" hidden></aside>
       </div>
       <section id="canopy-showcase" class="canopy-showcase" aria-label="P2MR explorer" hidden>

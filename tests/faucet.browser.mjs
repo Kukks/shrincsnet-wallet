@@ -33,6 +33,9 @@ const activation = "0000002083fd5fc455f8beda229b9aae1b9ef88c7630f82d0c3b996aa6ce
 const tip = "1".repeat(64);
 const txid = "f1".repeat(32);
 const amount = 50_000_000;
+const faucetUrl = address => "https://faucet.shrincsnet.com/?address=" + address;
+const faucetLimits = { min_sats: 10_000, max_sats: 100_000_000, default_sats: 10_000_000,
+  cooldown_secs: 900, daily_cap_sats: 500_000_000 };
 const sha = bytes => createHash("sha256").update(bytes).digest();
 const headerHash = header => sha(sha(Buffer.from(header, "hex"))).reverse().toString("hex");
 const txStatus = height => sha(Buffer.from(txid + ":" + height + ":")).toString("hex");
@@ -75,6 +78,38 @@ try {
   const shots = process.env.CANOPY_SHOWCASE_SHOTS;
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
   const pageErrors = [];
+  const faucetRequests = [];
+  const claims = [];
+  let releaseClaim;
+  const releaseFirstClaim = new Promise(resolve => { releaseClaim = resolve; });
+  await page.context().route("https://faucet.shrincsnet.com/**", route => {
+    faucetRequests.push(route.request().method());
+    return route.abort();
+  });
+  await page.context().route("https://mcp.shrincsnet.com/**", async route => {
+    const request = route.request();
+    assert.equal(request.url(), "https://mcp.shrincsnet.com/mcp");
+    const headers = { "access-control-allow-origin": "*", "access-control-allow-methods": "POST, OPTIONS",
+      "access-control-allow-headers": "content-type, mcp-protocol-version" };
+    if (request.method() === "OPTIONS") return route.fulfill({ status: 204, headers });
+    assert.equal(request.method(), "POST");
+    const { jsonrpc, id, method, params } = request.postDataJSON();
+    assert.equal(jsonrpc, "2.0");
+    assert.equal(method, "tools/call");
+    const respond = payload => route.fulfill({
+      headers, json: { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify(payload) }] } }
+    });
+    if (params.name === "faucet_info") {
+      assert.deepEqual(params.arguments, {});
+      return respond({ limits: faucetLimits, balance_sats: 200_000_000 });
+    }
+    assert.equal(params.name, "faucet_claim");
+    claims.push(params.arguments);
+    if (claims.length === 2) return route.fulfill({ status: 429, headers });
+    assert.equal(claims.length, 1);
+    await releaseFirstClaim;
+    return respond({ txid, ...params.arguments, explorer: "https://mempool.shrincsnet.com/tx/" + txid });
+  });
   page.on("pageerror", error => pageErrors.push(error.message));
   await page.routeWebSocket("wss://shrincsnet.com/electrum-websocket", ws => {
     socket = ws;
@@ -114,9 +149,53 @@ try {
   assert.equal(evidence.rows, 0);
   const toast = page.locator("#payment-toast");
   assert.equal(await toast.isVisible(), false);
+  const { addresses: [initialAddress, nextAddress] } = await page.evaluate(async () => {
+    const { invoke } = await import("./engine.js");
+    return invoke({ op: "addresses", branch: 0, start: 0, count: 2 });
+  });
+  const openFaucet = page.getByRole("button", { name: "Faucet", exact: true });
+  const faucetDialog = page.getByRole("dialog", { name: "Get test coins", exact: true });
+  const faucetLink = faucetDialog.getByRole("link", { name: "Open SHRINCSnet faucet", exact: true });
+  const faucetAddress = page.locator("#faucet-address");
+  const claimAmount = faucetDialog.getByLabel("Amount in sats", { exact: true });
+  const claimButton = faucetDialog.getByRole("button", { name: "Request test coins", exact: true });
+  const closeDialog = page.getByRole("button", { name: "Close dialog", exact: true });
+  await openFaucet.click();
+  await faucetLink.waitFor();
+  assert.equal(await faucetAddress.textContent(), initialAddress);
+  assert.equal(await faucetLink.getAttribute("href"), faucetUrl(initialAddress));
+  assert.equal(await faucetLink.getAttribute("target"), "_blank");
+  assert.equal(await faucetLink.getAttribute("rel"), "noopener noreferrer");
+  await page.waitForFunction(value => document.querySelector("#wallet-dialog input[type=number]")?.value === value,
+    String(faucetLimits.default_sats));
+  assert.deepEqual(claims, []);
+  await claimAmount.fill(String(amount));
+  try {
+    const [request] = await Promise.all([
+      page.waitForRequest(request => request.url() === "https://mcp.shrincsnet.com/mcp" &&
+        request.method() === "POST" && request.postDataJSON().params.name === "faucet_claim"),
+      claimButton.click()
+    ]);
+    assert.deepEqual(request.postDataJSON().params.arguments, { address: initialAddress, sats: amount });
+    const form = faucetDialog.locator("form");
+    assert.equal(await form.locator("button[type=submit]").isDisabled(), true);
+    await form.evaluate(element => element.requestSubmit());
+  } finally {
+    releaseClaim();
+  }
+  await faucetDialog.getByText("Test coins requested.", { exact: true }).waitFor();
+  assert.equal(await faucetDialog.getByRole("link", { name: /View transaction/ }).getAttribute("href"),
+    "https://mempool.shrincsnet.com/tx/" + txid);
+  assert.equal(claims.length, 1);
+  await closeDialog.click();
 
   await page.getByRole("button", { name: "Receive", exact: true }).click();
   receivingAddress = await page.locator("#wallet-dialog .address").textContent();
+  assert.equal(receivingAddress, initialAddress);
+  const receiveFaucet = page.getByRole("link", { name: /Open testnet faucet/ });
+  const receiveQr = page.locator("#wallet-dialog .qr svg");
+  const initialQr = await receiveQr.evaluate(element => element.outerHTML);
+  assert.equal(await receiveFaucet.getAttribute("href"), faucetUrl(receivingAddress));
   fundedScript = scriptFor(receivingAddress);
   fundedHash = sha(Buffer.from(fundedScript, "hex")).reverse().toString("hex");
   assert.ok(evidence.subscriptions.has(fundedHash));
@@ -135,6 +214,8 @@ try {
   await toast.waitFor({ state: "hidden" });
   assert.equal(await page.getByRole("dialog", { name: "Receive test coins" }).isVisible(), true);
   assert.equal(await page.locator("#wallet-dialog .address").textContent(), receivingAddress);
+  assert.equal(await receiveQr.evaluate(element => element.outerHTML), initialQr);
+  assert.equal(await receiveFaucet.getAttribute("href"), faucetUrl(receivingAddress));
   const activity = page.locator("#activity");
   const row = activity.locator("button[data-pending]");
   await row.waitFor();
@@ -156,19 +237,45 @@ try {
   await page.locator("#balance").getByText("50,000,000").waitFor();
   await page.locator("#pending").waitFor({ state: "hidden" });
   assert.equal(await page.locator("#wallet-dialog .address").textContent(), receivingAddress);
-  await page.getByRole("button", { name: "Close dialog" }).click();
+  await closeDialog.click();
   await activity.getByRole("button", { name: /Received, \+50,000,000 sats, Confirmed, Inspect witness/ }).waitFor();
   assert.equal(await activity.locator("#activity-list li").count(), 1);
+  await openFaucet.click();
+  await faucetLink.waitFor();
+  assert.equal(await faucetAddress.textContent(), nextAddress);
+  assert.equal(await faucetLink.getAttribute("href"), faucetUrl(nextAddress));
+  if (shots) await page.screenshot({ path: join(shots, "canopy-faucet-link-desktop.png") });
+  await claimAmount.fill("250000");
+  await claimButton.click();
+  await faucetDialog.getByRole("alert").getByText(/rate-limited/i).waitFor();
+  assert.deepEqual(claims[1], { address: nextAddress, sats: 250_000 });
+  assert.equal(claims.length, 2);
+  assert.equal(await faucetLink.getAttribute("href"), faucetUrl(nextAddress));
+  assert.equal(await faucetLink.isVisible(), true);
+  await page.setViewportSize({ width: 360, height: 780 });
+  assert.equal(await faucetLink.isVisible(), true);
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 360);
+  if (shots) await page.screenshot({ path: join(shots, "canopy-faucet-link-mobile.png") });
+  await closeDialog.click();
+  await page.setViewportSize({ width: 1440, height: 900 });
   await page.reload();
   await activity.getByRole("button", { name: /Received, \+50,000,000 sats, Confirmed, Inspect witness/ }).waitFor();
   assert.equal(await toast.isVisible(), false);
+  await openFaucet.click();
+  await faucetLink.waitFor();
+  assert.equal(await faucetLink.getAttribute("href"), faucetUrl(nextAddress));
+  assert.equal(claims.length, 2);
+  await closeDialog.click();
   evidence.closed = false;
   await page.getByRole("button", { name: "Settings" }).click();
   await page.getByRole("button", { name: "Close wallet" }).click();
   await page.getByRole("button", { name: "Reopen test wallet" }).waitFor();
   assert.equal(evidence.closed, true);
+  assert.equal(await openFaucet.isVisible(), false);
+  assert.equal(await page.locator("#wallet-faucet[href]").count(), 0);
+  assert.deepEqual(faucetRequests, []);
   assert.deepEqual(pageErrors, []);
-  console.log("Batched Electrum discovery, mempool update, confirmation, and lock verified in Chromium.");
+  console.log("Batched Electrum discovery, mempool update, confirmation, mocked faucet claims, fallback, and lock verified in Chromium.");
 } finally {
   await browser.close();
   await new Promise(resolve => server.close(resolve));

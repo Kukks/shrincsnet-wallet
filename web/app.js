@@ -4,6 +4,7 @@ import { renderShowcase, clearShowcase } from './showcase.js';
 import { openSignedWitness } from './showcase.js';
 import { renderDashboard, resetDashboard } from './dashboard.js';
 import { renderCoinControl, resetCoinControl, coinSelection, coinPicker, clearCoinSelection } from './coins.js';
+import { getFaucetInfo, claimTestCoins } from './faucet.js';
 
 const byId = id => document.getElementById(id);
 const dialog = byId('wallet-dialog');
@@ -20,6 +21,7 @@ let paymentOpen = false;
 let generation = 0;
 let stopWatching;
 let updateReceive;
+let updateFaucet;
 
 function el(tag, text = '', className = '') {
   const node = document.createElement(tag);
@@ -73,6 +75,7 @@ function lockedView() {
   stopWatching?.();
   stopWatching = undefined;
   updateReceive = undefined;
+  updateFaucet = undefined;
   clearShowcase();
   resetDashboard();
   resetCoinControl();
@@ -81,6 +84,7 @@ function lockedView() {
   unlocked = false;
   synced = false;
   state = null;
+  byId('open-faucet').disabled = true;
   byId('welcome').hidden = false;
   byId('dashboard').hidden = true;
   byId('open-settings').hidden = !saved;
@@ -248,6 +252,7 @@ function watchVisible(immediate = false) {
 function renderSnapshot(snapshot) {
   state = snapshot;
   synced = true;
+  byId('open-faucet').disabled = !snapshot.address;
   const chainStatus = byId('chain-status');
   chainStatus.textContent = `${state.live ? 'Live' : 'Auto-refresh'} · Block ${sats(state.height)}`;
   chainStatus.title = state.live ? 'Updates from SHRINCSnet Electrum subscriptions' : 'Checks for new payments every 30 seconds';
@@ -255,10 +260,113 @@ function renderSnapshot(snapshot) {
   renderCoinControl(snapshot);
   renderShowcase(snapshot);
   updateReceive?.();
+  updateFaucet?.();
 }
 
 function needsSync() {
   if (!synced) throw new Error('Refresh your balance first to confirm the network and discover your address history.');
+}
+
+function faucetDialog() {
+  const form = el('form');
+  const address = el('div', '', 'address');
+  address.id = 'faucet-address';
+  const fallback = el('a', 'Open SHRINCSnet faucet', 'external');
+  fallback.id = 'wallet-faucet';
+  fallback.target = '_blank';
+  fallback.rel = 'noopener noreferrer';
+  const status = el('p', 'Checking faucet availability…', 'fine faucet-status');
+  status.id = 'faucet-status';
+  status.setAttribute('role', 'status');
+  const options = el('fieldset', '', 'faucet-options');
+  options.disabled = true;
+  const amount = input('number', { required: true, inputMode: 'numeric', step: 1 });
+  const presetRow = el('div', '', 'faucet-presets');
+  const presets = [1, 10, 50, 100].map(millions => {
+    const value = millions * 1_000_000;
+    const pick = button(millions + 'M sats', () => {
+      amount.value = String(value);
+      selectPreset();
+    });
+    pick.setAttribute('aria-label', sats(value) + ' sats');
+    presetRow.append(pick);
+    return { value, pick };
+  });
+  amount.addEventListener('input', selectPreset);
+  options.append(field('Amount in sats', amount), presetRow);
+  form.append(options);
+  let current;
+  let claiming = false;
+  let limits;
+
+  function selectPreset() {
+    for (const { value, pick } of presets) pick.setAttribute('aria-pressed', String(amount.valueAsNumber === value));
+  }
+
+  function showAddress() {
+    if (!form.isConnected || claiming) return;
+    current = state?.address;
+    address.textContent = current ?? 'No receive address available.';
+    fallback.hidden = !current;
+    if (current) fallback.href = wallet.faucetUrl(current);
+    else fallback.removeAttribute('href');
+    options.disabled = request.disabled = !current || !limits;
+  }
+
+  const request = el('button', 'Request test coins', 'primary');
+  request.type = 'submit';
+  request.disabled = true;
+  form.append(request);
+  form.addEventListener('submit', event => {
+    event.preventDefault();
+    if (request.disabled) return;
+    content.querySelector('[role=alert]')?.remove();
+    task(request, async () => {
+      const requestedAddress = current;
+      if (!requestedAddress || requestedAddress !== state?.address)
+        throw new Error('Review your current receiving address before requesting test coins.');
+      const value = amount.valueAsNumber;
+      if (!Number.isSafeInteger(value) || value < limits.min || value > limits.max)
+        throw new Error('Enter an amount within the faucet limits.');
+      claiming = true;
+      options.disabled = true;
+      fallback.removeAttribute('href');
+      try {
+        const txid = await claimTestCoins(requestedAddress, value);
+        const explorer = el('a', 'View transaction');
+        explorer.href = wallet.explorerTx(txid);
+        explorer.target = '_blank';
+        explorer.rel = 'noopener noreferrer';
+        status.replaceChildren(el('strong', 'Test coins requested.'), document.createTextNode(' '), explorer);
+        status.className = 'notice faucet-result';
+        fallback.hidden = true;
+        form.remove();
+        wallet.watchAddress(requestedAddress);
+      } finally {
+        claiming = false;
+      }
+    }, 'Requesting…').finally(showAddress);
+  });
+  const body = el('div', '', 'faucet-body');
+  body.append(el('p', 'Receiving address', 'fine faucet-label'), address, status, form, fallback);
+  modal('Get test coins', body);
+  updateFaucet = showAddress;
+  showAddress();
+  getFaucetInfo().then(info => {
+    if (!form.isConnected) return;
+    limits = info;
+    amount.min = String(info.min);
+    amount.max = String(info.max);
+    amount.value = String(info.defaultSats);
+    for (const { value, pick } of presets) pick.disabled = value < info.min || value > info.max;
+    selectPreset();
+    status.textContent = `${sats(info.min)}–${sats(info.max)} sats per request. ${Math.ceil(info.cooldownSeconds / 60)} min cooldown.`;
+    showAddress();
+  }).catch(() => {
+    if (!form.isConnected) return;
+    form.hidden = true;
+    status.textContent = 'Canopy couldn’t reach the faucet. Try opening the faucet page.';
+  });
 }
 
 async function receiveDialog() {
@@ -529,6 +637,7 @@ dialog.addEventListener('cancel', event => {
 });
 dialog.addEventListener('close', () => {
   updateReceive = undefined;
+  updateFaucet = undefined;
   content.replaceChildren();
 });
 document.addEventListener('visibilitychange', () => watchVisible(true));
@@ -548,6 +657,7 @@ byId('unlock').addEventListener('click', () => {
   }, 'Opening test wallet…');
 });
 byId('refresh').addEventListener('click', refresh);
+byId('open-faucet').addEventListener('click', faucetDialog);
 byId('open-settings').addEventListener('click', settingsDialog);
 for (const id of ['receive', 'guide-receive', 'send']) {
   byId(id).addEventListener('click', async () => {
