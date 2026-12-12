@@ -7,7 +7,8 @@
     <NBitcoinSource Condition="'$(NBitcoinSource)' == ''">../../.deps/NBitcoin</NBitcoinSource>
   </PropertyGroup>
   <ItemGroup>
-    <EmbeddedResource Include="recovery-v1.json" LogicalName="Canopy.RecoveryV1Vectors.json" />
+    <EmbeddedResource Include="recovery-v1.json" LogicalName="Canopy.Recovery.v1.json" />
+    <EmbeddedResource Include="recovery-v2.json" LogicalName="Canopy.Recovery.v2.json" />
     <Compile Include="../../Wallet.Wasm/WalletApi.cs" />
     <Compile Include="../../Wallet.Wasm/SignetKeys.cs" />
     <Compile Include="../../Wallet.Wasm/WalletInspection.cs" />

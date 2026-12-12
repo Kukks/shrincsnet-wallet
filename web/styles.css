@@ -103,6 +103,11 @@ dialog[open] > .modal-head {
   scroll-padding-block: 4px;
 }
 .modal-head h2 { margin: 0; }
+.profile-label {
+  margin-bottom: 8px;
+  color: var(--forest);
+  font-weight: 680;
+}
 .close { background: var(--canvas); border-color: var(--line); min-width: 44px; padding: 4px; font-size: 24px; line-height: 1; color: var(--forest-dark); }
 form, .fields { display: grid; gap: 12px; }
 dialog p:last-child { margin-bottom: 0; }

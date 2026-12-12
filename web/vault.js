@@ -16,6 +16,16 @@ function read() {
     return storage(local => local.getItem(storageKey));
 }
 
+function recordId(value) {
+    try {
+        const { salt } = JSON.parse(value);
+        decode(salt, 16);
+        return "legacy-" + salt;
+    } catch {
+        return undefined;
+    }
+}
+
 function browserCrypto() {
     if (!globalThis.crypto?.subtle) {
         throw new Error("Encrypted wallet storage needs a secure browser context (HTTPS or localhost).");
@@ -55,6 +65,10 @@ export function exists() {
     return read() !== null;
 }
 
+export function identity() {
+    return recordId(read());
+}
+
 export async function encryptWallet(words, password) {
     if (typeof password !== "string" || Array.from(password).length < 10) {
         throw new Error("Use at least 10 characters for your vault passphrase.");
@@ -90,6 +104,7 @@ export async function save(words, password) {
     } else {
         write();
     }
+    return recordId(value);
 }
 
 export async function decryptWallet(value, password) {
@@ -114,10 +129,15 @@ export async function decryptWallet(value, password) {
     }
 }
 
-export async function load(password) {
+export async function loadRecord(password) {
     const value = read();
     if (value === null) throw new Error("This browser has no saved wallet.");
-    return decryptWallet(value, password);
+    const payload = await decryptWallet(value, password);
+    return { id: recordId(value), payload };
+}
+
+export async function load(password) {
+    return (await loadRecord(password)).payload;
 }
 
 export function remove() {

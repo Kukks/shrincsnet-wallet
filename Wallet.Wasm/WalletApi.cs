@@ -29,11 +29,11 @@ internal static class WalletApi
             var request = document.RootElement;
             reply = ReadString(request, "op", 16) switch
             {
-                "create" => Create(),
-                "restore" => Restore(ReadString(request, "words", 320)),
+                "create" => Create(ReadProfile(request)),
+                "restore" => Restore(ReadString(request, "words", 320), ReadProfile(request)),
                 "lock" => Lock(),
                 "addresses" => Addresses(RequireWallet(), request),
-                "watch" => Watch(RequireWallet()),
+                "watch" => Watch(RequireWallet(), request),
                 "tree" => Tree(RequireWallet(), request),
                 "inspect" => Inspect(request),
                 "quote" => Payment(RequireWallet(), request, PaymentAction.Quote),
@@ -59,14 +59,17 @@ internal static class WalletApi
         return JsonSerializer.Serialize(reply, WalletJson.Default.WalletReply);
     }
 
-    private static WalletReply Create()
+    private static string ReadProfile(JsonElement request) =>
+        request.TryGetProperty("profile", out _) ? ReadString(request, "profile", 2) : SignetKeys.LegacyProfile;
+
+    private static WalletReply Create(string profile)
     {
         byte[] entropy = RandomNumberGenerator.GetBytes(16);
         try
         {
             var mnemonic = new Mnemonic(Wordlist.English, entropy);
-            Replace(new SignetKeys(mnemonic));
-            return new(true, Id: active!.Id, Words: mnemonic.ToString());
+            Replace(new SignetKeys(mnemonic, profile));
+            return new(true, Id: active!.Id, Words: mnemonic.ToString(), Profile: active.Profile);
         }
         finally
         {
@@ -74,15 +77,15 @@ internal static class WalletApi
         }
     }
 
-    private static WalletReply Restore(string words)
+    private static WalletReply Restore(string words, string profile)
     {
         var mnemonic = new Mnemonic(words.ToLowerInvariant(), Wordlist.English);
         if (mnemonic.Words.Length != 12)
             throw new WalletInputException("Enter the wallet's 12 English recovery words.");
         if (!mnemonic.IsValidChecksum)
             throw new WalletInputException("The recovery words did not pass the BIP39 checksum.");
-        Replace(new SignetKeys(mnemonic));
-        return new(true, Id: active!.Id);
+        Replace(new SignetKeys(mnemonic, profile));
+        return new(true, Id: active!.Id, Profile: active.Profile);
     }
 
     private static WalletReply Lock()
@@ -105,20 +108,29 @@ internal static class WalletApi
         uint start = (uint)ReadInteger(request, "start", 0, SignetKeys.MaxIndex);
         int count = (int)ReadInteger(request, "count", 1, 1000);
         SignetKeys.Validate(branch, checked(start + (uint)count - 1));
+        if (!keys.IsLegacy && request.TryGetProperty("cache", out var cache) && cache.ValueKind == JsonValueKind.String)
+            keys.ImportAddressCache(branch, start, count, cache.GetString()!);
         var addresses = new string[count];
         for (int i = 0; i < count; i++)
             addresses[i] = keys.Output(branch, start + (uint)i).Address;
-        return new(true, Addresses: addresses);
+        return new(true, Addresses: addresses, Cache: keys.ExportAddressCache(branch, start, count));
     }
 
-    private static WalletReply Watch(SignetKeys keys) =>
-        new(true, ReceiveDescriptor: keys.WatchDescriptor(0), ChangeDescriptor: keys.WatchDescriptor(1));
+    private static WalletReply Watch(SignetKeys keys, JsonElement request)
+    {
+        int Count(string name) => request.TryGetProperty(name, out _) ?
+            (int)ReadInteger(request, name, 1, SignetKeys.WatchLimit) : 20;
+
+        int receive = keys.IsLegacy ? 1 : Count("receiveCount");
+        int change = keys.IsLegacy ? 1 : Count("changeCount");
+        return new(true, ReceiveDescriptor: keys.WatchDescriptor(0, receive), ChangeDescriptor: keys.WatchDescriptor(1, change));
+    }
 
     private static WalletReply Tree(SignetKeys keys, JsonElement request)
     {
         uint branch = (uint)ReadInteger(request, "branch", 0, 1);
         uint index = (uint)ReadInteger(request, "index", 0, SignetKeys.MaxIndex);
-        return keys.Output(branch, index).DescribeTree(branch, index);
+        return keys.Output(branch, index).DescribeTree(branch, index, keys.DescribePaths(branch, index));
     }
 
     private static WalletReply Inspect(JsonElement request)
@@ -144,13 +156,13 @@ internal static class WalletApi
         };
 
         uint changeIndex = (uint)ReadInteger(request, "changeIndex", 0, SignetKeys.MaxIndex);
-        Script changeScript = keys.Output(1, changeIndex).ScriptPubKey;
-        if (recipient == changeScript && amount != 0)
+        var changeOutput = keys.Output(1, changeIndex);
+        if (recipient == changeOutput.ScriptPubKey && amount != 0)
             throw new WalletInputException("Choose a destination distinct from the pending change address.");
 
         bool exactInputs = request.TryGetProperty("exactInputs", out var exact) && exact.GetBoolean();
         var coins = ReadCoins(request, exactInputs);
-        var plan = Plan(keys, recipient, changeScript, amount, coins, rate, usePq, exactInputs);
+        var plan = Plan(keys, recipient, changeOutput, amount, coins, rate, usePq, exactInputs);
         string? hex = null;
         string? txid = null;
         string? psbt = null;
@@ -199,7 +211,7 @@ internal static class WalletApi
                 new SelectedCoin(coin.Outpoint.Hash.ToString(), coin.Outpoint.N)).ToArray(), Hex: hex, Txid: txid, Psbt: psbt, PrevoutScripts: prevoutScripts);
     }
 
-    private static PaymentPlan Plan(SignetKeys keys, Script recipient, Script changeScript, long amount,
+    private static PaymentPlan Plan(SignetKeys keys, Script recipient, WalletOutput changeOutput, long amount,
         List<SpendCoin> coins, long rate, bool usePq, bool exactInputs)
     {
         var transaction = Bitcoin.Instance.Shrincsnet.CreateTransaction();
@@ -211,7 +223,7 @@ internal static class WalletApi
 
         var selected = new List<SpendCoin>();
         byte[] placeholder = new byte[usePq ? ShrincsPublicKey.StatelessSignatureSize : 64];
-        int witnessSize = keys.Output(1, 0).GetSpendPath(usePq).CreateWitness([placeholder]).ToBytes().Length;
+        int witnessSize = changeOutput.GetSpendPath(usePq).CreateWitness([placeholder]).ToBytes().Length;
         long inputFee = rate * (41 + witnessSize / 4);
         long total = 0;
         foreach (var coin in coins)
@@ -248,7 +260,7 @@ internal static class WalletApi
             return new(transaction, selected, total, payment.Value.Satoshi, noChangeFee, 0, finalSize);
         }
 
-        var change = transaction.Outputs.Add(Money.Zero, changeScript);
+        var change = transaction.Outputs.Add(Money.Zero, changeOutput.ScriptPubKey);
         int vsize = transaction.GetVirtualSize();
         long fee = vsize * rate;
         long changeValue = total - amount - fee;
@@ -291,21 +303,36 @@ internal static class WalletApi
 
     private static void Sign(SignetKeys keys, PSBT proposal, List<SpendCoin> coins, HashcoverSpendPath[] paths, bool usePq)
     {
-        using var receivePq = usePq && coins.Any(coin => coin.Branch == 0) ? keys.Shrincs(0) : null;
-        using var changePq = usePq && coins.Any(coin => coin.Branch == 1) ? keys.Shrincs(1) : null;
-        for (int i = 0; i < coins.Count; i++)
+        var pq = new Dictionary<(uint Branch, uint Index), ShrincsPrivateKey>();
+        try
         {
-            var coin = coins[i];
-            var input = proposal.Inputs[i];
-            byte[] signature;
-            if (usePq)
-                signature = input.SignHashcover(paths[i], (coin.Branch == 0 ? receivePq : changePq)!).ToBytes();
-            else
+            for (int i = 0; i < coins.Count; i++)
             {
-                using var key = keys.Schnorr(coin.Branch, coin.Index);
-                signature = input.SignHashcover(paths[i], key).ToBytes();
+                var coin = coins[i];
+                var input = proposal.Inputs[i];
+                byte[] signature;
+                if (usePq)
+                {
+                    var slot = (coin.Branch, Index: keys.IsLegacy ? 0u : coin.Index);
+                    if (!pq.TryGetValue(slot, out var key))
+                    {
+                        key = keys.Shrincs(slot.Branch, slot.Index);
+                        pq.Add(slot, key);
+                    }
+                    signature = input.SignHashcover(paths[i], key).ToBytes();
+                }
+                else
+                {
+                    using var key = keys.Schnorr(coin.Branch, coin.Index);
+                    signature = input.SignHashcover(paths[i], key).ToBytes();
+                }
+                input.FinalizeHashcover(paths[i], [signature], ValidationFlags);
             }
-            input.FinalizeHashcover(paths[i], [signature], ValidationFlags);
+        }
+        finally
+        {
+            foreach (var key in pq.Values)
+                key.Dispose();
         }
     }
 
@@ -436,7 +463,7 @@ internal sealed record WalletReply(bool Ok, string? Error = null, string? Id = n
     WalletLeafView[]? Leaves = null, int? Weight = null, string[]? PrevoutScripts = null,
     [property: JsonPropertyName("inputDetails")] WalletInputView[]? InputDetails = null,
     [property: JsonPropertyName("outputs")] WalletOutputView[]? OutputDetails = null,
-    WalletDerivationView? Derivation = null);
+    WalletDerivationView? Derivation = null, string? Profile = null, string? Cache = null);
 
 internal sealed record SelectedCoin(string Txid, uint Vout);
 

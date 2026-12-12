@@ -213,7 +213,7 @@ function paintTree(row, tree) {
     const { profile, schnorrPath, shrincsPath } = tree.derivation;
     const derivation = detailBlock('Key derivation · ' + profile, 'canopy-commitment');
     derivation.append(dataRow('Schnorr · BIP32', schnorrPath),
-      dataRow('SHRINCS · Hash-only', shrincsPath));
+      dataRow(profile === 'Canopy v2' ? 'SHRINCS · Hardened per address' : 'SHRINCS · Hash-only', shrincsPath));
     treeView.append(derivation);
   }
 }

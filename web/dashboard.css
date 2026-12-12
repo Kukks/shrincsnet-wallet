@@ -22,6 +22,12 @@
   gap: 10px;
   font-size: 14px;
 }
+.wallet-profile {
+  display: block;
+  margin-top: 4px;
+  color: #d3e6dc;
+  font-size: 12px;
+}
 .wallet-status {
   border-radius: 20px;
   border: 1px solid #93ada1;

@@ -16,6 +16,8 @@ python -m http.server 8150 --bind 127.0.0.1 --directory dist
 
 Open [the local wallet](http://127.0.0.1:8150/). The build fetches a pinned [NBitcoin fork revision](https://github.com/Kukks/NBitcoin/tree/c858c375a6c806da63beac4cdeedbece12caa627) based on [NBitcoin PR #1399](https://github.com/MetacoSA/NBitcoin/pull/1399). GitHub Actions publishes the same `dist/` layout to GitHub Pages.
 
+The release build compiles .NET ahead of time to speed up SHRINCS key generation. In headless Chromium on a Windows desktop, generating the first 40 unique receive and change keys took about 22 seconds with this build and 78 seconds with the interpreter. One new key took about 0.54 seconds with ahead-of-time compilation. These measurements exclude network discovery. The runtime payload is about 12 MB with gzip in this test build. Actual transfer size and key generation time vary by host and device.
+
 Run the JavaScript unit and integration tests with Node.js 24.
 
 ```sh
@@ -24,17 +26,17 @@ node --test tests/*.test.mjs
 
 ## Wallet policy and recovery
 
-The [Canopy v1 recovery profile](docs/recovery-v1.md) derives two key trees from the same 12-word English BIP39 mnemonic with an empty BIP39 passphrase. Schnorr uses BIP32 at `m/1212433201'/1'/2'/1850'/branch/index`. SHRINCS uses a separate hash-only tree at `m/1212433201'/1'/2'/1850'/branch'/0'`. Branch `0` receives payments and branch `1` takes change.
+New wallets use the [Canopy v2 recovery profile](docs/recovery-v2.md). One 12-word English BIP39 mnemonic derives two independent key trees with an empty BIP39 passphrase. Schnorr uses BIP32 at `m/1212433201'/1'/0'/1850'/branch/index`. SHRINCS uses hardened-only derivation at `m/360'/1'/1850'/branch'/index'`. Branch `0` receives payments and branch `1` takes change. Every address has its own Schnorr and SHRINCS key. The P2MR explorer shows the paths under **Key derivation**.
 
-Each P2MR address commits to two leaves. Either Schnorr or SHRINCS can authorize a spend. The SHRINCS key is shared within each branch, and a per-address tag derived from the Schnorr child chain code makes the SHRINCS leaf distinct at each index. The P2MR explorer shows both paths under **Key derivation**. The recovery profile records the exact derivation and includes public test vectors.
+Each P2MR address commits to two leaves, and either Schnorr or SHRINCS can authorize a spend. Record the recovery profile with the 12 words. Use the [Canopy v1 profile](docs/recovery-v1.md) for original wallets. It reconstructs the tagged leaves and shared SHRINCS branch keys. The two profiles derive separate wallets from the same words. In Settings, choose **Open per-address wallet** or **Open original wallet** to switch between them.
 
-Canopy saves new and restored demo wallets in this browser and reopens them on refresh. IndexedDB stores the encrypted recovery words alongside a nonextractable AES-GCM key. Anyone with access to this browser profile can open the demo wallet. Use a disposable test phrase and keep a copy of the recovery words before clearing site data or switching browsers.
+Canopy saves new and restored demo wallets in this browser and reopens them on refresh. IndexedDB stores encrypted recovery data alongside a nonextractable AES-GCM key. Older records that contain only the words open as Canopy v1. Anyone with access to this browser profile can open the demo wallet. Use a disposable test phrase and keep a copy of the recovery words and profile before clearing site data or switching browsers.
 
 Settings can show the recovery words, close the session, remove the saved wallet, or add password protection. Adding a password replaces the browser-key vault with AES-GCM encryption using PBKDF2-SHA256 and 600,000 iterations. Existing password-protected wallets still require their password. The storage mode leaves derived keys and addresses unchanged. Signing runs in a dedicated .NET WASM worker, and SHRINCS uses stateless signatures every time, including after restore.
 
 Discovery uses a gap of 20 unused addresses on each branch and scans through this browser's saved issuance positions. [Recovery limits](docs/recovery-v1.md#recover-or-watch)
 
-Settings can export the two public Hashcover descriptors, one for receive and one for change. Compatible software can derive the same addresses without the recovery words. Keep the export private if you want to avoid connecting your addresses to one another.
+Settings exports public Hashcover descriptors. Canopy v2 exports one fixed descriptor per watched address, ordered by receive index and then change index. Export again to give a watcher a longer range. Canopy v1 exports two ranged descriptors, one for each branch. Keep these exports private to avoid linking your addresses.
 
 In payment review, use **Partially signed transaction (PSBT)** to download the draft for a compatible signer or import a signed Base64 PSBT. Canopy verifies the funding transactions again, accepts signatures only for the exact reviewed transaction and leaf, then runs the NBitcoin Hashcover interpreter before presenting the broadcast confirmation. Signed transactions can also be downloaded as a finalized PSBT. The app uses stateless SHRINCS or Schnorr signatures with the default sighash for its wallet templates.
 
@@ -54,7 +56,7 @@ The workspace lists all watched receive and change addresses, including unused l
 
 ## Verify the signer
 
-The native fixture exercises three inputs, both spend paths, send max, recovery and invalid prevouts. Both spend paths were also verified using the C++ interpreter from the pinned node. To independently verify the emitted signatures, use Python 3.14 and the pinned SHRINCSnet Bitcoin functional test framework.
+The native fixtures exercise three inputs, both spend paths, watch-only reconstruction, PSBTs, recovery and invalid prevouts. The Canopy v2 spend includes independent SHRINCS keys for two receive indices and one change index. Both profiles' spend paths were verified using the C++ interpreter from the pinned node. To independently verify the emitted signatures, use Python 3.14 and the pinned SHRINCSnet Bitcoin functional test framework.
 
 ```sh
 dotnet run -c Release --project tests/Signer -- .deps/public-vectors.json

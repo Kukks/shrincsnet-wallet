@@ -45,6 +45,7 @@ const server = createServer(async (request, response) => {
 const words = "abandon ".repeat(11) + "about";
 const expectedId = "3fee447ea6b659223962deecfa78389e";
 const expectedAddress = "tb1zfq503eduzpnuzw3d4sqj8wagfaxq22hju9gxlssp6za4ej7z7q7qupy0yc";
+const v2 = JSON.parse(await readFile(new URL("../tests/Signer/recovery-v2.json", import.meta.url), "utf8"));
 
 function witnessProgram(address) {
     const alphabet = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
@@ -63,18 +64,18 @@ function witnessProgram(address) {
     return Buffer.from(bytes);
 }
 
-function fundingTransaction(addresses) {
+function fundingTransaction(outputs) {
     const value = 100_000;
     const amount = Buffer.alloc(8);
     amount.writeBigUInt64LE(BigInt(value));
-    const input = Buffer.from("0200000001" + "dd".repeat(32) + "0000000000ffffffff02", "hex");
-    const outputs = addresses.map(address => Buffer.concat([
+    const input = Buffer.from("0200000001" + "dd".repeat(32) + "0000000000ffffffff", "hex");
+    const outputBytes = outputs.map(({ address }) => Buffer.concat([
         amount, Buffer.from("225220", "hex"), witnessProgram(address)
     ]));
-    const raw = Buffer.concat([input, ...outputs, Buffer.alloc(4)]);
+    const raw = Buffer.concat([input, Buffer.from([outputs.length]), ...outputBytes, Buffer.alloc(4)]);
     const hash = data => createHash("sha256").update(data).digest();
     const txid = hash(hash(raw)).reverse().toString("hex");
-    return addresses.map((_, vout) => ({ txid, vout, value, branch: vout, index: 10, raw: raw.toString("hex") }));
+    return outputs.map(({ branch, index }, vout) => ({ txid, vout, value, branch, index, raw: raw.toString("hex") }));
 }
 
 await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
@@ -95,6 +96,7 @@ try {
 
     const restore = await invoke({ op: "restore", words });
     assert.equal(restore.id, expectedId);
+    assert.equal(restore.profile, "v1");
     const [receive, change] = await Promise.all([0, 1].map(async branch =>
         (await invoke({ op: "addresses", branch, start: 10, count: 1 })).addresses[0]
     ));
@@ -114,7 +116,7 @@ try {
     assert.match(descriptors.changeDescriptor, /^mr\(.+#[a-z0-9]{8}$/);
     assert.notEqual(descriptors.receiveDescriptor, descriptors.changeDescriptor);
 
-    const coins = fundingTransaction([receive, change]);
+    const coins = fundingTransaction([receive, change].map((address, branch) => ({ address, branch, index: 10 })));
     for (const mode of ["schnorr", "shrincs"]) {
         const payment = { address: expectedAddress, amount: 150_000, rate: 2, mode, changeIndex: 11, coins };
         const quote = await invoke({ op: "quote", ...payment });
@@ -148,7 +150,38 @@ try {
     await invoke({ op: "lock" });
     await assert.rejects(invoke({ op: "addresses", branch: 0, start: 10, count: 1 }), /unlock/i);
     assert.equal((await invoke({ op: "restore", words })).id, expectedId);
-    console.log("Chromium WASM primitives, restore, addresses, QR, locked state, and funding verification passed.");
+
+    await assert.rejects(invoke({ op: "restore", words, profile: "v9" }), /profile/i);
+    const modern = await invoke({ op: "restore", words, profile: "v2" });
+    assert.equal(modern.profile, "v2");
+    assert.notEqual(modern.id, expectedId);
+    for (const { branch, index, address, root, schnorrPath, shrincsPath, schnorrScript, shrincsScript } of v2.outputs) {
+        const output = await invoke({ op: "tree", branch, index });
+        assert.deepEqual([output.address, output.root], [address, root]);
+        assert.deepEqual(output.derivation, { profile: "Canopy v2", schnorrPath, shrincsPath });
+        assert.deepEqual(output.leaves.map(leaf => leaf.script), [schnorrScript, shrincsScript]);
+        assert.deepEqual(output.leaves[1].opcodes.map(op => op.name), ["OP_PUSHBYTES_48", "OP_CHECKSHRINCS"]);
+    }
+
+    const samples = [[0, 10], [0, 11], [1, 0]].map(([branch, index]) =>
+        v2.outputs.find(output => output.branch === branch && output.index === index));
+    const payment = { address: expectedAddress, amount: 250_000, rate: 2, mode: "shrincs",
+        changeIndex: 1, coins: fundingTransaction(samples) };
+    const quote = await invoke({ op: "quote", ...payment });
+    const signed = await invoke({ op: "sign", ...payment });
+    assert.equal(signed.inputs, samples.length);
+    assert.equal(signed.vsize, quote.vsize);
+    assert.equal(signed.fee, quote.fee);
+    const inspected = await invoke({ op: "inspect", hex: signed.hex, prevoutScripts: signed.prevoutScripts });
+    for (const input of inspected.inputDetails) {
+        assert.equal(input.path, "p2mr-script");
+        assert.equal(input.witness[0].length, 11554);
+        assert.equal(input.witness[1], samples[input.vout].shrincsScript);
+    }
+    assert.equal((await invoke({ op: "importPsbt", ...payment, psbt: signed.psbt })).hex, signed.hex);
+    assert.equal((await invoke({ op: "restore", words, profile: "v2" })).id, modern.id);
+    assert.equal((await invoke({ op: "restore", words })).id, expectedId);
+    console.log("Chromium WASM primitives, v1/v2 recovery, per-address keys, and v2 multi-input SHRINCS signing passed.");
 } finally {
     clearTimeout(deadline);
     await browser?.close();

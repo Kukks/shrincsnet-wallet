@@ -35,7 +35,8 @@ $project = Join-Path $repoRoot 'Wallet.Wasm/Wallet.Wasm.csproj'
 if (-not (Test-Path -LiteralPath (Join-Path $repoRoot 'Wallet.Wasm/WalletApi.cs'))) {
     throw 'WalletApi.cs is required for a publishable wallet.'
 }
-dotnet publish $project -c Release -m:1 -nr:false -p:UseSharedCompilation=false --disable-build-servers
+dotnet publish $project -c Release -m:1 -nr:false -p:UseSharedCompilation=false --disable-build-servers `
+    -p:RunAOTCompilation=true -p:WasmBuildNative=true -p:WasmEmitSymbolMap=false
 
 $appBundle = Join-Path $repoRoot 'Wallet.Wasm/bin/Release/net10.0/browser-wasm/AppBundle'
 $framework = Join-Path $appBundle '_framework'

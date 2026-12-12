@@ -102,6 +102,7 @@ try {
   await page.goto(url);
   await page.getByRole('button', {name: 'Restore a test wallet'}).click();
   await page.getByLabel('Your 12 recovery words').fill(fixtureWords);
+  await page.getByLabel('Wallet profile').selectOption('v1');
   await page.getByRole('button', {name: 'Restore wallet', exact: true}).click();
   const card = page.getByRole('complementary', {name: 'Coin control'});
   await card.getByText('3 unspent', {exact: true}).waitFor();

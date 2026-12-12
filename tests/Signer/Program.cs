@@ -11,7 +11,8 @@ Require(Ok(restore), "Public seed should restore.");
 string id = restore.GetProperty("id").GetString()!;
 Require(id == "3fee447ea6b659223962deecfa78389e" && !restore.TryGetProperty("words", out _),
     "Restore exposes only the deterministic wallet ID.");
-VerifyRecoveryProfile(Words);
+Require(restore.GetProperty("profile").GetString() == "v1", "An unversioned restore opens the original profile.");
+VerifyRecoveryProfile(Words, "v1");
 string[] receive = Addresses(0, 10, 2);
 string[] change = Addresses(1, 0, 2);
 Require(receive[0] == "tb1zfq503eduzpnuzw3d4sqj8wagfaxq22hju9gxlssp6za4ej7z7q7qupy0yc",
@@ -217,8 +218,16 @@ Require(Ok(Call(new { op = "restore", words = Words })) && Addresses(0, 10, 2).S
 
 Console.WriteLine($"Public BIP39 fixture ID {id}. First tested receive {receive[0]}.");
 Console.WriteLine("Passed derivation, quotes, verified multi-input signing in both modes, send max, mutations and recovery.");
+var perAddress = VerifyPerAddressWallet(Words, id, address, a);
 if (args.Length != 0)
-    File.WriteAllText(args.Single(), JsonSerializer.Serialize(new { words = Words, id, firstReceive = Addresses(0, 0, 1)[0], receive, change, address, coins = new[] { a, b, c }, vectors }));
+{
+    Require(Ok(Call(new { op = "restore", words = Words, profile = "v1" })), "Restore v1 after the v2 tests.");
+    File.WriteAllText(args.Single(), JsonSerializer.Serialize(new
+    {
+        words = Words, id, firstReceive = Addresses(0, 0, 1)[0], receive, change, address, coins = new[] { a, b, c },
+        vectors, perAddress
+    }));
+}
 
 static JsonElement Call(object request)
 {
@@ -228,13 +237,14 @@ static JsonElement Call(object request)
 
 static bool Ok(JsonElement result) => result.GetProperty("ok").GetBoolean();
 
-static void VerifyRecoveryProfile(string words)
+static JsonElement[] VerifyRecoveryProfile(string words, string profile)
 {
-    using var stream = typeof(Funding).Assembly.GetManifestResourceStream("Canopy.RecoveryV1Vectors.json")!;
+    using var stream = typeof(Funding).Assembly.GetManifestResourceStream($"Canopy.Recovery.{profile}.json")!;
     using var vectors = JsonDocument.Parse(stream);
     JsonElement fixture = vectors.RootElement;
     Require(fixture.GetProperty("mnemonic").GetString() == words, "The recovery vectors use the public BIP39 fixture.");
-    foreach (var output in fixture.GetProperty("outputs").EnumerateArray())
+    var outputs = fixture.GetProperty("outputs").EnumerateArray().ToArray();
+    foreach (var output in outputs)
     {
         int branch = output.GetProperty("branch").GetInt32();
         int index = output.GetProperty("index").GetInt32();
@@ -249,11 +259,164 @@ static void VerifyRecoveryProfile(string words)
         Check(leaves[0], "script", output, "schnorrScript");
         Check(leaves[1], "script", output, "shrincsScript");
     }
-    Console.WriteLine("Canopy v1 recovery vectors match the two paths, leaf scripts, roots and addresses.");
+    Console.WriteLine($"Canopy {profile} recovery vectors match both paths, leaf scripts, roots and addresses.");
+    return outputs.Select(output => output.Clone()).ToArray();
 
     static void Check(JsonElement actual, string field, JsonElement expected, string vectorField) =>
         Require(actual.GetProperty(field).GetString() == expected.GetProperty(vectorField).GetString(),
             $"The recovery profile changed {vectorField}.");
+}
+
+static object VerifyPerAddressWallet(string words, string legacyId, string address, Funding legacyCoin)
+{
+    const string profile = "v2";
+    Require(Call(new { op = "create" }).GetProperty("profile").GetString() == "v1",
+        "An unversioned create request from an older client uses its original profile.");
+    var created = Call(new { op = "create", profile });
+    string generated = created.GetProperty("words").GetString()!;
+    Require(created.GetProperty("profile").GetString() == profile &&
+        new Mnemonic(generated, Wordlist.English) is { IsValidChecksum: true, Words.Length: 12 },
+        "New wallets use Canopy v2 and 12 BIP39 words.");
+    Require(Call(new { op = "restore", words = generated, profile }).GetProperty("id").GetString() ==
+        created.GetProperty("id").GetString(), "Recover a freshly created wallet in the selected profile.");
+
+    var opened = Call(new { op = "restore", words, profile });
+    string id = opened.GetProperty("id").GetString()!;
+    Require(id != legacyId && opened.GetProperty("profile").GetString() == profile &&
+        !opened.TryGetProperty("words", out _), "The two profiles have distinct wallet IDs.");
+    Require(!Ok(Call(new { op = "restore", words, profile = "v3" })) &&
+        !Ok(Call(new { op = "restore", words, profile = 2 })),
+        "Reject unknown or malformed recovery profiles.");
+    var outputs = VerifyRecoveryProfile(words, profile);
+    string[] AddressList(uint branch) => outputs.Where(row => row.GetProperty("branch").GetUInt32() == branch)
+        .Select(row => row.GetProperty("address").GetString()!).ToArray();
+    var receiveWithFirst = AddressList(0);
+    string firstReceive = receiveWithFirst[0];
+    string[] receive = receiveWithFirst[1..];
+    string[] change = AddressList(1);
+    Require(outputs.Select(row => row.GetProperty("shrincsScript").GetString()!).Distinct().Count() == outputs.Length &&
+        outputs.All(row => row.GetProperty("shrincsScript").GetString() is { Length: 100 } script &&
+            script.StartsWith("30") && script.EndsWith("d2")),
+        "Each index has a different SHRINCS key and the 50-byte leaf has no tag.");
+    Require(Addresses(0, 0, 1)[0] == firstReceive && Addresses(0, 10, 2).SequenceEqual(receive) &&
+        Addresses(1, 0, 2).SequenceEqual(change), "Address batches follow both HD paths.");
+    Require(!Ok(Call(new { op = "addresses", branch = 0, start = SignetKeys.MaxIndex, count = 2 })) &&
+        !Ok(Call(new { op = "tree", branch = 2, index = 0 })), "Reject invalid address coordinates.");
+    CheckAddressCache(words, profile, firstReceive, change[0]);
+
+    var network = Bitcoin.Instance.Shrincsnet;
+    var watch = Call(new { op = "watch", receiveCount = 1, changeCount = 2 });
+    CheckDescriptors("receiveDescriptor", [firstReceive]);
+    CheckDescriptors("changeDescriptor", change);
+    Require(!Ok(Call(new { op = "watch", receiveCount = 0 })) && !Ok(Call(new { op = "watch", changeCount = 501 })),
+        "Reject invalid v2 watch ranges.");
+    void CheckDescriptors(string property, string[] addresses)
+    {
+        string[] descriptors = watch.GetProperty(property).GetString()!.Split('\n');
+        Require(descriptors.Length == addresses.Length, "Watch export covers the requested range.");
+        for (int i = 0; i < descriptors.Length; i++)
+        {
+            var descriptor = HashcoverDescriptor.Parse(descriptors[i], network);
+            Require(!descriptor.IsRanged && descriptor.Derive().GetAddress(network).ToString() == addresses[i],
+                "The fixed watch descriptor reproduces the indexed wallet address.");
+        }
+    }
+
+    var funding = network.CreateTransaction();
+    funding.Inputs.Add(new OutPoint(uint256.One, 52));
+    funding.Outputs.Add(Money.Satoshis(55_000), WalletApi.Destination(receive[0]));
+    funding.Outputs.Add(Money.Satoshis(45_000), WalletApi.Destination(receive[1]));
+    funding.Outputs.Add(Money.Satoshis(55_000), WalletApi.Destination(change[0]));
+    string txid = funding.GetHash().ToString();
+    string raw = funding.ToHex();
+    Funding[] coins = [new(txid, 0, 55_000, 0, 10, raw), new(txid, 1, 45_000, 0, 11, raw), new(txid, 2, 55_000, 1, 0, raw)];
+    var vectors = new List<object>();
+    Require(!Ok(Payment("sign", address, 25_000, "shrincs", [legacyCoin])),
+        "Reject funding outputs from the other recovery profile.");
+
+    using var keys = new SignetKeys(new Mnemonic(words, Wordlist.English), profile);
+    foreach (string mode in new[] { "schnorr", "shrincs" })
+    {
+        bool pq = mode == "shrincs";
+        var quote = Payment("quote", address, 115_000, mode, coins.Select(coin => coin with { raw = null }).ToArray());
+        var draft = Payment("exportPsbt", address, 115_000, mode, coins);
+        var signed = Payment("sign", address, 115_000, mode, coins);
+        Require(Ok(quote) && Ok(draft) && Ok(signed), $"Quote, export, and sign with three v2 {mode} keys.");
+        foreach (string field in new[] { "amount", "fee", "total", "change", "vsize", "inputs", "selected" })
+            Require(quote.GetProperty(field).GetRawText() == signed.GetProperty(field).GetRawText() &&
+                draft.GetProperty(field).GetRawText() == signed.GetProperty(field).GetRawText(),
+                $"The v2 {mode} quote and PSBT must match the signed transaction.");
+        var tx = Transaction.Parse(signed.GetProperty("hex").GetString()!, network);
+        var prevouts = tx.Inputs.Select(input => funding.Outputs[input.PrevOut.N]).ToArray();
+        int vsize = tx.GetVirtualSize();
+        int signatureSize = pq ? ShrincsPublicKey.StatelessSignatureSize : 64;
+        int scriptSize = pq ? 50 : 34;
+        Require(prevouts.Length == 3 && VerifyInputs(tx, prevouts) && tx.Inputs.All(input =>
+            input.WitScript.PushCount == 3 && input.WitScript.GetUnsafePush(0).Length == signatureSize &&
+            input.WitScript.GetUnsafePush(1).Length == scriptSize && input.WitScript.GetUnsafePush(2).Length == 33),
+            "The interpreter accepts each signature and exact witness shape for the selected address.");
+        Require(tx.Outputs[1].ScriptPubKey == WalletApi.Destination(change[1]) &&
+            155_000 - tx.TotalOut.Satoshi == vsize * 2 && signed.GetProperty("vsize").GetInt32() == vsize,
+            "Check exact fees and the per-address change script.");
+        var unsigned = PSBT.Parse(draft.GetProperty("psbt").GetString()!, network);
+        foreach (var input in unsigned.Inputs)
+        {
+            var coin = coins.Single(coin => coin.vout == input.PrevOut.N);
+            var path = input.GetHashcoverPaths().Single();
+            if (pq)
+            {
+                using var key = keys.Shrincs(coin.branch, coin.index);
+                input.SignHashcover(path, key);
+            }
+            else
+            {
+                using var key = keys.Schnorr(coin.branch, coin.index);
+                input.SignHashcover(path, key);
+            }
+        }
+        Require(Ok(Payment("importPsbt", address, 115_000, mode, coins, unsigned.ToBase64())),
+            "Accept partial signatures from the distinct address keys.");
+        var imported = Payment("importPsbt", address, 115_000, mode, coins, signed.GetProperty("psbt").GetString());
+        Require(Ok(imported) && imported.GetProperty("hex").GetString() == tx.ToHex(),
+            "Accept the finalized v2 PSBT for the same payment.");
+        Require(!Ok(Payment("sign", address, 115_000, mode, [coins[0] with { index = 11 }, coins[1], coins[2]])),
+            "Reject a neighboring address index even on the same branch.");
+        Console.WriteLine($"Canopy v2 {mode}: three inputs, {vsize} vB, {vsize * 2} sats fee.");
+        vectors.Add(new
+        {
+            mode, transaction = tx.ToHex(),
+            prevouts = prevouts.Select(output => Convert.ToHexStringLower(output.ToBytes())).ToArray()
+        });
+    }
+
+    Call(new { op = "lock" });
+    Require(Call(new { op = "restore", words, profile }).GetProperty("id").GetString() == id &&
+        Addresses(0, 10, 2).SequenceEqual(receive) && Addresses(1, 0, 2).SequenceEqual(change),
+        "A seed and its selected profile restore identical per-address receive and change keys.");
+    return new { id, firstReceive, receive, change, coins, vectors };
+}
+
+static void CheckAddressCache(string words, string profile, string receive, string change)
+{
+    var original = Call(new { op = "addresses", branch = 0, start = 0, count = 1 });
+    string cache = original.GetProperty("cache").GetString()!;
+    byte[] altered = Convert.FromBase64String(cache);
+    altered[0] ^= 1;
+    foreach (var (branch, supplied, expected) in new[]
+    {
+        (0, cache, receive),
+        (0, Convert.ToBase64String(altered), receive),
+        (1, cache, change)
+    })
+    {
+        Call(new { op = "lock" });
+        Require(Ok(Call(new { op = "restore", words, profile })), "Reopen before importing the public cache.");
+        var result = Call(new { op = "addresses", branch, start = 0, count = 1, cache = supplied });
+        Require(result.GetProperty("addresses")[0].GetString() == expected,
+            "The public cache cannot substitute a tampered or differently scoped key.");
+        string authenticated = result.GetProperty("cache").GetString()!;
+        Require((authenticated == cache) == (branch == 0), "Cache authentication binds the branch.");
+    }
 }
 
 static string[] Addresses(int branch, int start, int count) =>

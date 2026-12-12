@@ -16,6 +16,7 @@ let saved = null;
 let unlocked = false;
 let synced = false;
 let state = null;
+let firstReceiveAddress;
 let busy = false;
 let scanning = false;
 let paymentOpen = false;
@@ -86,6 +87,7 @@ function lockedView() {
   unlocked = false;
   synced = false;
   state = null;
+  firstReceiveAddress = undefined;
   byId('open-faucet').disabled = true;
   byId('welcome').hidden = false;
   byId('dashboard').hidden = true;
@@ -103,14 +105,27 @@ function lockedView() {
 }
 
 function dashboard() {
+  const profile = wallet.activeProfile();
   unlocked = true;
   byId('welcome').hidden = true;
   byId('dashboard').hidden = false;
+  byId('wallet-profile').textContent = wallet.walletProfiles[profile];
+  for (const id of ['receive', 'guide-receive', 'send']) byId(id).disabled = profile === 'v2';
   byId('session-reminder').hidden = saved;
   byId('open-settings').hidden = false;
   if (dialog.open) dialog.close();
   watchVisible();
   refresh();
+}
+
+function showOpenedWallet(result) {
+  saved = result.saved;
+  dashboard();
+  if (result.profileWarning) notice(result.profileWarning, true);
+}
+
+function activeReceiveAddress() {
+  return synced ? state.address : firstReceiveAddress;
 }
 
 function errorMessage(error) {
@@ -189,11 +204,16 @@ function restoreDialog() {
   const form = el('form');
   const words = document.createElement('textarea');
   Object.assign(words, {required: true, autocomplete: 'off', spellcheck: false, autocapitalize: 'none', rows: 4});
-  form.append(field('Your 12 recovery words', words));
+  const profile = document.createElement('select');
+  for (const version of ['v2', 'v1']) profile.add(new Option(wallet.walletProfiles[version], version));
+  const hint = el('p', 'Choose the profile from your backup. Backups made before Canopy v2 use the original wallet.', 'fine');
+  hint.id = 'restore-profile-hint';
+  profile.setAttribute('aria-describedby', hint.id);
+  form.append(field('Wallet profile', profile), hint, field('Your 12 recovery words', words));
   submit(form, 'Restore wallet', async () => {
-    ({ saved } = await wallet.restore(words.value.trim().toLowerCase().replace(/\s+/g, ' ')));
+    const result = await wallet.restore(words.value.toLowerCase(), profile.value);
     words.value = '';
-    dashboard();
+    showOpenedWallet(result);
   }, 'Restoring…');
   modal('Restore a test wallet', el('p', 'Enter your Canopy test phrase. Never enter a real wallet phrase.'), form);
 }
@@ -203,9 +223,9 @@ function unlockDialog() {
   const password = input('password', { required: true, autocomplete: 'current-password' });
   form.append(field('Wallet password', password));
   submit(form, 'Unlock', async () => {
-    await wallet.unlock(password.value);
+    const result = await wallet.unlock(password.value);
     password.value = '';
-    dashboard();
+    showOpenedWallet(result);
   }, 'Decrypting…');
   modal('Unlock test wallet', form);
 }
@@ -219,8 +239,19 @@ async function refresh() {
   byId('chain-status').textContent = 'Syncing…';
   notice();
   try {
-    const snapshot = await wallet.sync({onProgress: ({scanned}) => {
-      if (unlocked && attempt === generation) byId('chain-status').textContent = `Scanning ${scanned} addresses`;
+    if (wallet.activeProfile() === 'v2' && !state && !firstReceiveAddress) {
+      byId('chain-status').textContent = 'Preparing address…';
+      const receive = await wallet.prepareFreshReceive().catch(() => undefined);
+      if (!unlocked || attempt !== generation) return;
+      if (receive && !synced) {
+        firstReceiveAddress = receive;
+        for (const id of ['receive', 'guide-receive', 'open-faucet']) byId(id).disabled = false;
+      }
+    }
+    const snapshot = await wallet.sync({onProgress: ({ scanned, deriving, derived, checking }) => {
+      if (!unlocked || attempt !== generation) return;
+      byId('chain-status').textContent = deriving
+        ? `Deriving ${derived}/${deriving} keys…` : `Scanning ${scanned + (checking ?? 0)} addresses…`;
     }});
     if (!unlocked || attempt !== generation) return;
     renderSnapshot(snapshot);
@@ -255,6 +286,8 @@ function watchVisible(immediate = false) {
 function renderSnapshot(snapshot) {
   state = snapshot;
   synced = true;
+  firstReceiveAddress = undefined;
+  for (const id of ['receive', 'guide-receive', 'send']) byId(id).disabled = false;
   byId('open-faucet').disabled = !snapshot.address;
   const chainStatus = byId('chain-status');
   chainStatus.textContent = `${state.live ? 'Live' : 'Auto-refresh'} · Block ${sats(state.height)}`;
@@ -321,7 +354,7 @@ function faucetDialog() {
 
   function showAddress() {
     if (!form.isConnected || claiming) return;
-    current = state?.address;
+    current = activeReceiveAddress();
     address.textContent = current ?? 'No receive address available.';
     addressPreview.textContent = current ? current.slice(0, 9) + '…' + current.slice(-6) : '';
     fallback.hidden = !current;
@@ -341,7 +374,7 @@ function faucetDialog() {
     task(request, async () => {
       try {
         const requestedAddress = current;
-        if (!requestedAddress || requestedAddress !== state?.address)
+        if (!requestedAddress || requestedAddress !== activeReceiveAddress())
           throw new Error('Review your current receiving address before requesting test coins.');
         const value = amount.valueAsNumber;
         if (!Number.isSafeInteger(value) || value < limits.min || value > limits.max)
@@ -398,7 +431,7 @@ async function receiveDialog() {
   qr.setAttribute('role', 'img');
   qr.setAttribute('aria-label', 'QR code for the SHRINCSnet test wallet address');
   const address = el('div', '', 'address');
-  let current = synced ? state.address : await wallet.receiveAddress();
+  let current = synced ? state.address : firstReceiveAddress ?? await wallet.receiveAddress();
   if (!current) throw new Error('This wallet has reached the receive address limit. Recover it with a wallet that supports a wider address range.');
   const copy = button('Copy address', async () => task(copy, async () => {
     await navigator.clipboard.writeText(current);
@@ -416,6 +449,7 @@ async function receiveDialog() {
   const payment = el('p', '', 'notice receive-payment');
   function updatePayment() {
     if (!payment.isConnected) return;
+    next.disabled = !synced;
     const row = state?.watched.find(item => item.address === current);
     const coin = row?.utxos.find(utxo => !utxo.confirmed && utxo.value > 0) ??
       row?.utxos.find(utxo => utxo.confirmed && utxo.value > 0);
@@ -426,7 +460,8 @@ async function receiveDialog() {
     payment.toggleAttribute('data-funded', !!funding);
     payment.toggleAttribute('data-confirmed', !!funding?.confirmed);
     if (!funding) {
-      payment.textContent = 'Watching this address for incoming test coins.';
+      payment.textContent = synced
+        ? 'Watching this address for incoming test coins.' : 'Your address is ready. Canopy is still scanning for payments.';
       return;
     }
     const link = el('a', 'View transaction ↗');
@@ -605,9 +640,11 @@ function signedDialog(signed, values, quote) {
 
 function settingsDialog() {
   const rows = [];
+  const profile = wallet.activeProfile();
   if (unlocked) {
     const backup = button('Show recovery phrase', () => task(backup, async () => {
-      modal('Recovery phrase', el('p', 'Keep these words private. They control this test wallet.'), phraseDetails(await wallet.backup()));
+      modal('Recovery phrase', el('p', 'Keep these words private and save the profile with them. Both are needed to recover these addresses.'),
+        el('p', wallet.walletProfiles[profile], 'profile-label'), phraseDetails(await wallet.backup()));
     }));
     const lock = button(saved === 'password' ? 'Lock wallet' : 'Close wallet', () => task(lock, async () => {
       await wallet.lock();
@@ -615,14 +652,19 @@ function settingsDialog() {
       lockedView();
     }));
     const watch = button('Export watch-only descriptors', () => task(watch, async () => {
+      if (profile === 'v2' && !synced) throw new Error('Wait for address discovery to finish before exporting the watched range.');
       const descriptors = await wallet.watchDescriptors();
       const save = button('Download descriptors', () => {
         downloadText(descriptors.receiveDescriptor + '\n' + descriptors.changeDescriptor, 'canopy-watch-only.txt');
       }, 'primary');
-      modal('Watch-only descriptors', el('p', 'The file contains the public receive descriptor on the first line and the public change descriptor on the second. Compatible software can derive your addresses from them. Share them only with wallets you trust.'), save);
+      const description = profile === 'v2'
+        ? `The file contains ${sats(descriptors.receiveCount)} receive and ${sats(descriptors.changeCount)} change descriptors, in that order. Each covers one address. Export again for later addresses.`
+        : 'The first line covers receive addresses. The second covers change. Compatible software can derive addresses using these public descriptors.';
+      modal('Watch-only descriptors', el('p', description), el('p', 'Share the file only with wallets you trust.', 'fine'), save);
     }));
     rows.push(backup, watch);
     if (saved !== 'password') rows.push(button('Set wallet password', saveDialog));
+    rows.push(button(profile === 'v1' ? 'Open per-address wallet' : 'Open original wallet', () => switchProfileDialog(profile)));
     rows.push(lock);
   }
   const reset = button('Remove wallet from browser', () => {
@@ -632,7 +674,7 @@ function settingsDialog() {
       dialog.close();
       lockedView();
     }), 'danger');
-    modal('Remove local wallet?', el('p', 'You’ll need your recovery phrase to open this wallet again.'), actions(button('Cancel', settingsDialog), remove));
+    modal('Remove local wallet?', el('p', 'You’ll need your recovery phrase and wallet profile to open these addresses again.'), actions(button('Cancel', settingsDialog), remove));
   }, 'danger');
   rows.push(reset);
   const storageInfo = saved === 'demo'
@@ -642,7 +684,29 @@ function settingsDialog() {
       : unlocked
         ? 'This wallet is temporary. Save your recovery words before closing the wallet or refreshing the page.'
         : 'Use only test recovery words with Canopy.';
-  modal('Wallet settings', el('p', storageInfo, 'fine'), actions(...rows));
+  const heading = profile ? [el('p', wallet.walletProfiles[profile], 'profile-label')] : [];
+  modal('Wallet settings', ...heading, el('p', storageInfo, 'fine'), actions(...rows));
+}
+
+function switchProfileDialog(profile) {
+  const target = profile === 'v1' ? 'v2' : 'v1';
+  const title = 'Open Canopy ' + target;
+  const open = button(title, () => task(open, async () => {
+    try {
+      await wallet.switchProfile(target);
+    } catch (error) {
+      stopWatching?.();
+      stopWatching = undefined;
+      if (wallet.activeProfile()) watchVisible(true);
+      else lockedView();
+      throw error;
+    }
+    lockedView();
+    dashboard();
+  }, 'Opening wallet…'), 'primary');
+  modal('Switch wallet profile', el('p', wallet.walletProfiles[target], 'profile-label'),
+    el('p', 'This profile uses the same recovery words with a separate set of addresses and balance. You can switch back in Settings.'),
+    actions(button('Back to settings', settingsDialog), open));
 }
 
 close.addEventListener('click', () => {
@@ -667,16 +731,14 @@ document.addEventListener('visibilitychange', () => watchVisible(true));
 
 const create = byId('create');
 create.addEventListener('click', () => task(create, async () => {
-  ({ saved } = await wallet.create());
-  dashboard();
+  showOpenedWallet(await wallet.create());
 }, 'Creating test wallet…'));
 byId('restore').addEventListener('click', restoreDialog);
 byId('unlock').addEventListener('click', () => {
   if (saved === 'password') return unlockDialog();
   const reopen = byId('unlock');
   return task(reopen, async () => {
-    ({ saved } = await wallet.reopen());
-    dashboard();
+    showOpenedWallet(await wallet.reopen());
   }, 'Opening test wallet…');
 });
 byId('refresh').addEventListener('click', refresh);
@@ -698,7 +760,7 @@ for (const node of setupButtons) node.disabled = true;
 try {
   const initial = await wallet.init();
   saved = initial.saved;
-  if (initial.reopened) dashboard();
+  if (initial.reopened) showOpenedWallet(initial);
   else lockedView();
   if (initial.error) notice(errorMessage(initial.error), true);
   if (initial.storageUnavailable) byId('startup').textContent = 'Browser storage is unavailable. Test wallets will close when you reload.';

@@ -8,7 +8,7 @@ registerHooks({
       const fixture = {
         "./engine.js": ["invoke"],
         "./network.js": ["explorerTx", "faucetUrl", "networkStatus", "openWalletScanner", "getTransaction", "getRawTx", "broadcast"],
-        "./vault.js": ["exists", "save", "load", "remove"]
+        "./vault.js": ["exists", "identity", "save", "loadRecord", "remove"]
       }[specifier];
       return {
         url: "data:text/javascript," + encodeURIComponent(fixture.map(name =>
@@ -23,17 +23,24 @@ registerHooks({
 const controller = await import("../web/controller.js");
 
 const id = "11".repeat(16);
+const originalId = "44".repeat(16);
+const vaultId = "test-vault";
 const txid = "22".repeat(32);
 const funding = "33".repeat(32);
 const hex = "00".repeat(32);
 const psbt = "cHNidP8BAAE=";
 const words = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+const v2Backup = JSON.stringify({ words, profile: "v2" });
 const address = (branch, index) => "tb1z-" + branch + "-" + index;
 const payment = { address: "tb1z-recipient", amount: 1_000, rate: 1, mode: "schnorr" };
 
 test("create, sync, quote, verify prevouts, publish explicitly, lock and recover", async () => {
   const values = new Map();
-  globalThis.localStorage = { getItem: key => values.get(key) ?? null, setItem: (key, value) => values.set(key, value) };
+  globalThis.localStorage = {
+    getItem: key => values.get(key) ?? null,
+    setItem: (key, value) => values.set(key, value),
+    removeItem: key => values.delete(key)
+  };
   let saved = false;
   let submits = 0;
   let fundingRequests = 0;
@@ -44,24 +51,34 @@ test("create, sync, quote, verify prevouts, publish explicitly, lock and recover
     selected: [{ txid: funding, vout: 1 }, { txid: funding, vout: 0 }] };
   globalThis.walletTest = {
     exists: () => saved,
+    identity: () => vaultId,
     save: async (actual, password) => {
-      assert.equal(actual, words);
+      assert.equal(actual, v2Backup);
       assert.equal(password, "public example");
       saved = true;
+      return vaultId;
     },
-    load: async () => words,
+    loadRecord: async () => ({ id: vaultId, payload: v2Backup }),
     remove: () => { saved = false; },
     async invoke(req) {
       switch (req.op) {
-        case "create": return { words, id };
-        case "restore": assert.equal(req.words, words); return { id };
+        case "create": assert.equal(req.profile, "v2"); return { words, id, profile: "v2" };
+        case "restore":
+          assert.equal(req.words, words);
+          assert.ok(["v1", "v2"].includes(req.profile));
+          return { id: req.profile === "v2" ? id : originalId, profile: req.profile };
         case "lock": return {};
         case "addresses": return { addresses: Array.from({ length: req.count }, (_, i) => address(req.branch, req.start + i)) };
         case "quote":
           assert.equal(req.coins.length, 2);
           assert.equal(req.coins[0].raw, undefined);
           return quote;
-        case "watch": return { receiveDescriptor: "mr(receive)", changeDescriptor: "mr(change)" };
+        case "watch":
+          assert.deepEqual([req.receiveCount, req.changeCount], [21, 20]);
+          return {
+            receiveDescriptor: Array.from({ length: 21 }, (_, index) => "receive " + index).join("\n"),
+            changeDescriptor: Array.from({ length: 20 }, (_, index) => "change " + index).join("\n")
+          };
         case "sign":
         case "exportPsbt":
         case "importPsbt":
@@ -106,11 +123,9 @@ test("create, sync, quote, verify prevouts, publish explicitly, lock and recover
   };
 
   assert.deepEqual(await controller.init(), { saved: null, storageUnavailable: true });
-  assert.deepEqual(await controller.create(), { id, saved: null, storageUnavailable: true });
+  assert.deepEqual(await controller.create(), { id, profile: "v2", saved: null, storageUnavailable: true, profileWarning: undefined });
   assert.equal(await controller.receiveAddress(), address(0, 0));
   assert.equal(await controller.backup(), words);
-  assert.deepEqual(await controller.watchDescriptors(),
-    { receiveDescriptor: "mr(receive)", changeDescriptor: "mr(change)" });
   await controller.save("public example");
   await assert.rejects(controller.quote(payment), /syncing/);
   const snapshot = await controller.sync();
@@ -119,6 +134,9 @@ test("create, sync, quote, verify prevouts, publish explicitly, lock and recover
   assert.equal(snapshot.activity[0].delta, 10_000);
   assert.equal(batches[0].length, 40);
   assert.equal(snapshot.watched.length, 41);
+  const { receiveDescriptor, changeDescriptor, receiveCount, changeCount } = await controller.watchDescriptors();
+  assert.deepEqual([receiveCount, changeCount], [21, 20]);
+  assert.deepEqual([receiveDescriptor.split("\n").at(-1), changeDescriptor.split("\n").at(-1)], ["receive 20", "change 19"]);
   assert.equal(await controller.nextAddress(), address(0, 2));
   assert.deepEqual(await controller.quote(payment), quote);
   assert.equal(fundingRequests, 0);
@@ -148,6 +166,7 @@ test("create, sync, quote, verify prevouts, publish explicitly, lock and recover
 
   await controller.quote(payment);
   await controller.sign();
+  await assert.rejects(controller.switchProfile("v1"), /current payment/);
   let resolve;
   gate = new Promise(done => { resolve = done; });
   const result = controller.publish();
@@ -158,6 +177,15 @@ test("create, sync, quote, verify prevouts, publish explicitly, lock and recover
   await rejected;
   assert.equal(submits, 1);
   await controller.unlock("public example");
+  await controller.switchProfile("v1");
+  assert.equal(controller.activeProfile(), "v1");
+  assert.equal(values.get("shrincsnet-wallet/cursors/v1/" + originalId), undefined);
+  await controller.lock();
+  await controller.unlock("public example");
+  assert.equal(controller.activeProfile(), "v1");
+  await controller.switchProfile("v2");
+  assert.equal(await controller.backup(), words);
+  assert.equal((await controller.sync()).address, address(0, 2));
   values.set("shrincsnet-wallet/cursors/v1/" + id, "[479,479]");
   const usualScan = globalThis.walletTest.scanAddress;
   let branch0Scans = 0;
@@ -185,7 +213,7 @@ test("mempool inputs are opt-in and confirmation updates only the changed watche
   globalThis.walletTest = {
     exists: () => false,
     async invoke(req) {
-      if (req.op === "create") return { words, id };
+      if (req.op === "create") return { words, id, profile: "v2" };
       if (req.op === "lock") return {};
       if (req.op === "addresses") return { addresses: Array.from({ length: req.count }, (_, i) => address(req.branch, req.start + i)) };
       if (req.op === "quote") {
@@ -261,7 +289,7 @@ test("manual coin control preserves exact inputs and rejects stale or unapproved
   const quote = { amount: 1_000, fee: 100, change: 3_900, total: 5_000, vsize: 100, inputs: 2, selected };
   Object.assign(globalThis.walletTest, {
     async invoke(req) {
-      if (req.op === "create") return { words, id };
+      if (req.op === "create") return { words, id, profile: "v2" };
       if (req.op === "lock") return {};
       if (req.op === "addresses") return { addresses: Array.from({ length: req.count }, (_, i) => address(req.branch, req.start + i)) };
       assert.equal(req.exactInputs, true);

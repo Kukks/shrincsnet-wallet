@@ -161,7 +161,7 @@ function checkPayments(snapshot) {
   for (const tx of snapshot.activity) {
     const previous = seen.get(tx.txid);
     const incoming = tx.delta > 0 && !tx.outgoing && receive.has(tx.txid);
-    if (!initial && incoming) {
+    if ((!initial || snapshot.freshWallet) && incoming) {
       if (!tx.confirmed && !previous?.pending && !previous?.confirmed) receipts.push(tx);
       if (tx.confirmed && !previous?.confirmed &&
           (previous?.pending || (!previous && (!tx.time || tx.time >= firstScanAt - 300)))) receipts.push(tx);

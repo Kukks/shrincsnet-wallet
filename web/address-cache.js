@@ -1,0 +1,98 @@
+const prefix = "shrincsnet-wallet/address-cache/v2/";
+const encoder = new TextEncoder();
+const salt = encoder.encode("Canopy v2 address cache");
+const ivSize = 12;
+const gcmTagSize = 16;
+const maxAddresses = 500;
+
+function scope(recordId) {
+  return prefix + encodeURIComponent(recordId) + "/";
+}
+
+function decode(text, expectedSize) {
+  if (typeof text !== "string" || text.length !== Math.ceil(expectedSize / 3) * 4) return;
+  const bytes = Uint8Array.from(atob(text), character => character.charCodeAt(0));
+  if (bytes.length === expectedSize) return bytes;
+}
+
+function encode(bytes) {
+  return btoa(String.fromCharCode(...bytes));
+}
+
+async function deriveKey(words, walletId) {
+  const normalized = words.normalize("NFKD").trim().toLowerCase().replace(/\s+/g, " ");
+  const bytes = encoder.encode(normalized);
+  try {
+    const material = await crypto.subtle.importKey("raw", bytes, "HKDF", false, ["deriveKey"]);
+    return await crypto.subtle.deriveKey(
+      { name: "HKDF", hash: "SHA-256", salt, info: encoder.encode(walletId) }, material,
+      { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+  } finally {
+    bytes.fill(0);
+  }
+}
+
+export function createAddressCache(words, walletId, recordId) {
+  const namespace = scope(recordId);
+  let key = deriveKey(words, walletId).catch(() => undefined);
+  const entry = (branch, start, count) => {
+    if ((branch !== 0 && branch !== 1) || !Number.isSafeInteger(start) || start < 0 ||
+        !Number.isSafeInteger(count) || count < 1 || start + count > maxAddresses) return;
+    const name = namespace + branch + "/" + start;
+    const additionalData = encoder.encode(name + "/" + count + "/" + walletId);
+    return { name, additionalData, size: count * 48 + 32 };
+  };
+  return {
+    async read(branch, start, count) {
+      try {
+        const item = entry(branch, start, count);
+        if (!key || !item) return;
+        const data = decode(localStorage.getItem(item.name), ivSize + item.size + gcmTagSize);
+        if (!data) return;
+        const material = await key;
+        if (!material || !key) return;
+        const plaintext = await crypto.subtle.decrypt(
+          { name: "AES-GCM", iv: data.subarray(0, ivSize), additionalData: item.additionalData },
+          material, data.subarray(ivSize));
+        if (key) return encode(new Uint8Array(plaintext));
+      } catch {
+        // The signer can derive a fresh batch whenever cache data is unavailable.
+      }
+    },
+    async write(branch, start, count, cache) {
+      try {
+        const item = entry(branch, start, count);
+        if (!key || !item) return;
+        const plaintext = decode(cache, item.size);
+        if (!plaintext) return;
+        const material = await key;
+        if (!material || !key) return;
+        const iv = crypto.getRandomValues(new Uint8Array(ivSize));
+        const ciphertext = await crypto.subtle.encrypt(
+          { name: "AES-GCM", iv, additionalData: item.additionalData }, material, plaintext);
+        const data = new Uint8Array(ivSize + ciphertext.byteLength);
+        data.set(iv);
+        data.set(new Uint8Array(ciphertext), ivSize);
+        if (key) localStorage.setItem(item.name, encode(data));
+      } catch {
+        // Persistence is optional, including when browser storage is full or disabled.
+      }
+    },
+    close() {
+      key = undefined;
+    }
+  };
+}
+
+export function clearAddressCache(recordId) {
+  if (!recordId) return;
+  try {
+    const namespace = scope(recordId);
+    for (let i = localStorage.length - 1; i >= 0; i--) {
+      const name = localStorage.key(i);
+      if (name?.startsWith(namespace)) localStorage.removeItem(name);
+    }
+  } catch {
+    // Retired vault IDs are never reused for saved address batches.
+  }
+}
