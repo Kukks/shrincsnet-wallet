@@ -45,7 +45,7 @@ def shrincs_public(branch):
     key_seed = mac(b"Bitcoin SHRINCS keygen", node[:32])[:48]
     return shrincs_keygen(key_seed, b"\x00\x1f")[1]
 
-def address(branch, index):
+def derive_output(branch, index):
     child = mac(b"Bitcoin seed", seed)
     for step in (*(hardened + x for x in path), branch, index):
         parent = child[:32]
@@ -60,7 +60,25 @@ def address(branch, index):
     pq = b"\x20" + sha256(child[32:]).digest() + b"\x75\x30" + shrincs_public(branch) + b"\xd2"
     leaf_hashes = [tagged(b"TapLeaf", bytes([0xc0, len(script)]) + script) for script in (normal, pq)]
     root = tagged(b"TapBranch", b"".join(sorted(leaf_hashes)))
-    return encode_segwit_address("tb", 2, root)
+    account = "m/" + "/".join(f"{step}'" for step in path)
+    return {
+        "branch": branch,
+        "index": index,
+        "schnorrPath": f"{account}/{branch}/{index}",
+        "shrincsPath": f"{account}/{branch}'/0'",
+        "address": encode_segwit_address("tb", 2, root),
+        "root": root.hex(),
+        "schnorrScript": normal.hex(),
+        "shrincsScript": pq.hex(),
+    }
+
+def address(branch, index):
+    return derive_output(branch, index)["address"]
+
+recovery = json.loads(Path(__file__).with_name("recovery-v1.json").read_text(encoding="utf-8"))
+assert recovery["profile"] == "Canopy v1" and recovery["mnemonic"] == fixture["words"]
+for output in recovery["outputs"]:
+    assert derive_output(output["branch"], output["index"]) == output
 
 assert address(0, 0) == fixture["firstReceive"]
 assert [address(0, index) for index in (10, 11)] == fixture["receive"]

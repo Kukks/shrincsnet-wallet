@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Globalization;
 using System.Security.Cryptography;
 using NBitcoin;
 using NBitcoin.Crypto;
@@ -8,7 +9,11 @@ namespace Wallet.Wasm;
 internal sealed class SignetKeys : IDisposable
 {
     internal const uint MaxIndex = 0x7fffffff;
+    internal const string RecoveryProfile = "Canopy v1";
     private static readonly uint[] AccountPath = [1212433201, 1, 2, 1850];
+    private const uint ShrincsSlot = 0;
+    private static readonly string AccountPathText = "m/" +
+        string.Join("/", AccountPath.Select(step => step.ToString(CultureInfo.InvariantCulture) + "'"));
     private readonly byte[] seed;
     private readonly ExtKey account;
     private readonly ExtPubKey[] branches;
@@ -40,6 +45,10 @@ internal sealed class SignetKeys : IDisposable
     }
 
     public string Id { get; }
+
+    internal static WalletDerivationView DescribePaths(uint branch, uint index) => new(RecoveryProfile,
+        FormattableString.Invariant($"{AccountPathText}/{branch}/{index}"),
+        FormattableString.Invariant($"{AccountPathText}/{branch}'/{ShrincsSlot}'"));
 
     internal static void Validate(uint branch, uint index)
     {
@@ -87,7 +96,7 @@ internal sealed class SignetKeys : IDisposable
             foreach (uint index in AccountPath)
                 DeriveHardened(index, node, input, output);
             DeriveHardened(branch, node, input, output);
-            DeriveHardened(0, node, input, output);
+            DeriveHardened(ShrincsSlot, node, input, output);
             HMACSHA512.HashData("Bitcoin SHRINCS keygen"u8, node[..32], output);
             return ShrincsPrivateKey.FromSeed(output[..ShrincsPrivateKey.SeedSize], ShrincsTreeShape.Unbalanced, depth: 31);
         }
@@ -140,7 +149,7 @@ internal sealed class WalletOutput
             [
                 WalletInspection.DescribeLeaf(normalLeaf, spendInfo.GetControlBlock(normalLeaf).ToBytes(), "Schnorr"),
                 WalletInspection.DescribeLeaf(pqLeaf, spendInfo.GetControlBlock(pqLeaf).ToBytes(), "SHRINCS")
-            ]);
+            ], Derivation: SignetKeys.DescribePaths(branch, index));
 
     public HashcoverSpendPath GetSpendPath(bool usePq)
     {
@@ -148,3 +157,5 @@ internal sealed class WalletOutput
         return HashcoverSpendPath.FromP2MR(leaf, spendInfo.GetControlBlock(leaf));
     }
 }
+
+internal sealed record WalletDerivationView(string Profile, string SchnorrPath, string ShrincsPath);

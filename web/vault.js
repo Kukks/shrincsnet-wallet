@@ -55,7 +55,7 @@ export function exists() {
     return read() !== null;
 }
 
-export async function save(words, password) {
+export async function encryptWallet(words, password) {
     if (typeof password !== "string" || Array.from(password).length < 10) {
         throw new Error("Use at least 10 characters for your vault passphrase.");
     }
@@ -63,8 +63,6 @@ export async function save(words, password) {
         throw new Error("No recovery phrase to save.");
     }
     const crypto = browserCrypto();
-    if (exists()) throw new Error("A saved wallet already exists. Remove it before saving a different wallet.");
-
     const bytes = encoder.encode(words);
     try {
         if (bytes.length > maxWordsBytes) throw new Error("Recovery phrase is too long to save.");
@@ -74,24 +72,27 @@ export async function save(words, password) {
         const encrypted = new Uint8Array(await crypto.subtle.encrypt(
             { name: "AES-GCM", iv, additionalData: associatedData }, key, bytes
         ));
-        const value = JSON.stringify({ version: 1, salt: encode(salt), iv: encode(iv), data: encode(encrypted) });
-        const write = () => {
-            if (exists()) throw new Error("A saved wallet already exists. Remove it before saving a different wallet.");
-            storage(local => local.setItem(storageKey, value));
-        };
-        if (globalThis.navigator?.locks) {
-            await globalThis.navigator.locks.request(storageKey, write);
-        } else {
-            write();
-        }
+        return JSON.stringify({ version: 1, salt: encode(salt), iv: encode(iv), data: encode(encrypted) });
     } finally {
         bytes.fill(0);
     }
 }
 
-export async function load(password) {
-    const value = read();
-    if (value === null) throw new Error("This browser has no saved wallet.");
+export async function save(words, password) {
+    if (exists()) throw new Error("A saved wallet already exists. Remove it before saving a different wallet.");
+    const value = await encryptWallet(words, password);
+    const write = () => {
+        if (exists()) throw new Error("A saved wallet already exists. Remove it before saving a different wallet.");
+        storage(local => local.setItem(storageKey, value));
+    };
+    if (globalThis.navigator?.locks) {
+        await globalThis.navigator.locks.request(storageKey, write);
+    } else {
+        write();
+    }
+}
+
+export async function decryptWallet(value, password) {
     const crypto = browserCrypto();
     try {
         if (typeof password !== "string" || value.length > 1024) throw new TypeError("Invalid vault");
@@ -111,6 +112,12 @@ export async function load(password) {
     } catch {
         throw new Error("Wrong passphrase or damaged saved wallet.");
     }
+}
+
+export async function load(password) {
+    const value = read();
+    if (value === null) throw new Error("This browser has no saved wallet.");
+    return decryptWallet(value, password);
 }
 
 export function remove() {

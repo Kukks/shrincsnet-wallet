@@ -1,6 +1,7 @@
 import { invoke } from "./engine.js";
 import * as net from "./network.js";
 import * as vault from "./vault.js";
+import * as demoVault from "./demo-vault.js";
 
 export const { explorerTx, faucetUrl } = net;
 
@@ -14,6 +15,7 @@ let epoch = 0;
 let session;
 let transition = Promise.resolve();
 let opening = false;
+let savedVault;
 
 function unlocked() {
   if (!session) throw new Error("Unlock the wallet first.");
@@ -63,20 +65,34 @@ function lifecycle(operation) {
   return run;
 }
 
-async function open(op, getWords) {
+async function open(op, getWords, persist = false) {
   if (session || opening) throw new Error("Lock the current wallet first.");
   opening = true;
   const token = ++epoch;
   return lifecycle(async () => {
     try {
+      if (persist && vault.exists()) throw new Error("Unlock the saved test wallet before creating another.");
       const words = getWords ? await getWords() : undefined;
       if (token !== epoch) throw new Error("Wallet opening cancelled.");
       const result = await invoke(words ? { op, words } : { op });
       if (token !== epoch) throw new Error("Wallet opening cancelled.");
       const phrase = words ?? result.words;
       if (typeof phrase !== "string" || phrase.length === 0) throw new Error("The recovery phrase is empty.");
+      let storageUnavailable = false;
+      if (persist) {
+        readCursors(result.id);
+        try {
+          const id = await demoVault.save(phrase);
+          savedVault = { id, mode: "demo" };
+        } catch (error) {
+          if (!(error instanceof demoVault.DemoStorageError)) throw error;
+          savedVault = undefined;
+          storageUnavailable = true;
+        }
+      }
+      if (token !== epoch) throw new Error("Wallet opening cancelled.");
       setSession(result, phrase, op === "create");
-      return op === "create" ? { words: phrase, id: result.id } : { id: result.id };
+      return { id: result.id, saved: savedVault?.mode ?? null, storageUnavailable };
     } catch (error) {
       await invoke({ op: "lock" }).catch(() => {});
       throw error;
@@ -87,30 +103,77 @@ async function open(op, getWords) {
 }
 
 export async function init() {
-  return { saved: vault.exists() };
+  if (vault.exists()) {
+    savedVault = { mode: "password", legacy: true };
+    return { saved: "password" };
+  }
+  try {
+    const record = await demoVault.read();
+    savedVault = record ? { id: record.id, mode: record.mode } : undefined;
+  } catch (error) {
+    if (error instanceof demoVault.DemoStorageError) {
+      savedVault = undefined;
+      return { saved: null, storageUnavailable: true };
+    }
+    savedVault = { mode: "damaged" };
+    return { saved: "damaged", error };
+  }
+  if (savedVault?.mode === "demo") {
+    try {
+      await reopen();
+      return { saved: "demo", reopened: true };
+    } catch (error) {
+      return { saved: "demo", error };
+    }
+  }
+  return { saved: savedVault?.mode ?? null };
 }
 
 export function create() {
-  return open("create");
+  return open("create", undefined, true);
 }
 
 export function restore(words) {
   return open("restore", () => {
     if (typeof words !== "string" || !words.trim()) throw new Error("Enter the recovery words.");
     return words.normalize("NFKD").trim().replace(/\s+/g, " ");
-  });
+  }, true);
+}
+
+async function loadDemo(mode, password) {
+  const record = await demoVault.read();
+  if (record?.mode !== mode) throw new Error("The saved test wallet changed. Reload the page to open it.");
+  const words = await demoVault.load(record, password);
+  savedVault = { id: record.id, mode };
+  return words;
+}
+
+export function reopen() {
+  return open("restore", () => loadDemo("demo"));
 }
 
 export function unlock(password) {
-  return open("restore", () => vault.load(password));
+  return open("restore", async () => {
+    if (!vault.exists()) return loadDemo("password", password);
+    const words = await vault.load(password);
+    savedVault = { mode: "password", legacy: true };
+    return words;
+  });
 }
 
 export function save(password) {
   const wallet = unlocked();
   return lifecycle(async () => {
     current(wallet);
-    if (password !== null) await vault.save(wallet.words, password);
+    if (savedVault?.mode === "demo") {
+      const id = await demoVault.protect(wallet.words, password, savedVault.id);
+      savedVault = { id, mode: "password" };
+    } else {
+      await vault.save(wallet.words, password);
+      savedVault = { mode: "password", legacy: true };
+    }
     current(wallet);
+    return { saved: savedVault.mode };
   });
 }
 
@@ -126,8 +189,12 @@ export function lock() {
 }
 
 export async function reset() {
+  await lifecycle(async () => {
+    if (savedVault?.legacy) vault.remove();
+    else if (savedVault) await demoVault.remove(savedVault.id);
+    savedVault = undefined;
+  });
   await lock();
-  await lifecycle(() => vault.remove());
 }
 
 export async function backup() {
@@ -163,6 +230,7 @@ function recordActivity(draft, rows) {
     if (delta !== null && !Number.isSafeInteger(delta)) throw new Error("Invalid activity total.");
     draft.activity.set(row.txid, {
       ...row, delta,
+      outgoing: (other?.outgoing ?? false) || row.delta < 0,
       confirmed: row.confirmed && (other?.confirmed ?? true),
       time: row.time ?? other?.time ?? 0
     });
@@ -262,7 +330,8 @@ async function snapshotWallet(wallet, { onProgress, fast }) {
   const address = index <= MAX_ISSUED ? await storedAddress(wallet, 0, index) : null;
   current(wallet);
   run.signal.throwIfAborted();
-  const draft = { activity: new Map(), coins: new Map(), confirmed: 0, pending: 0 };
+  const draft = { activity: new Map(), coins: new Map(), confirmed: 0, pending: 0,
+    reservedConfirmed: 0, reservedUnconfirmed: 0 };
   const watched = [...rows.values()].sort((a, b) => a.branch - b.branch || a.index - b.index).map(row => {
     draft.confirmed += row.confirmed;
     draft.pending += row.pending;
@@ -271,9 +340,13 @@ async function snapshotWallet(wallet, { onProgress, fast }) {
     let spendable = 0;
     let unconfirmed = 0;
     for (const utxo of row.utxos) {
-      if (utxo.value <= 0 || wallet.reserved.has(outpoint(utxo))) continue;
+      if (utxo.value <= 0) continue;
       const { txid, vout, value, confirmed } = utxo;
-      const coin = { txid, vout, value, confirmed, branch: row.branch, index: row.index };
+      if (wallet.reserved.has(outpoint(utxo))) {
+        draft[confirmed ? "reservedConfirmed" : "reservedUnconfirmed"] += value;
+        continue;
+      }
+      const coin = { txid, vout, value, confirmed, address: row.address, branch: row.branch, index: row.index };
       if (draft.coins.has(outpoint(coin))) throw new Error("SHRINCSnet returned conflicting unspent outputs.");
       draft.coins.set(outpoint(coin), coin);
       if (confirmed) spendable += value;
@@ -292,6 +365,10 @@ async function snapshotWallet(wallet, { onProgress, fast }) {
   wallet.lastConnection = source.connection;
   wallet.lastUsed = lastUsed;
   wallet.coins = draft.coins;
+  for (const txid of wallet.submitted ?? []) {
+    const tx = draft.activity.get(txid);
+    if (tx) tx.outgoing = true;
+  }
   wallet.activity = draft.activity;
   wallet.fresh = false;
   return {
@@ -299,6 +376,8 @@ async function snapshotWallet(wallet, { onProgress, fast }) {
     confirmed: draft.confirmed, pending: draft.pending,
     spendable: watched.reduce((sum, row) => sum + row.spendable, 0),
     mempoolSpendable: watched.reduce((sum, row) => sum + row.unconfirmed, 0),
+    reservedConfirmed: draft.reservedConfirmed, reservedUnconfirmed: draft.reservedUnconfirmed,
+    coins: [...draft.coins.values()].map(coin => ({ ...coin })),
     activity: [...draft.activity.values()].sort((a, b) => Number(a.confirmed) - Number(b.confirmed) || b.time - a.time),
     watched, live: source.live
   };
@@ -414,16 +493,64 @@ export async function nextAddress() {
   return address;
 }
 
+const MAX_INPUTS = 50;
+const OUTPOINT_PATTERN = /^[a-f0-9]{64}:(?:0|[1-9][0-9]{0,9})$/;
+
 function checkSelection(plan, result) {
   const eligible = new Set(plan.coins.map(outpoint));
-  if (!Array.isArray(result.selected) || !result.selected.length || result.selected.length > 50 ||
+  if (!Array.isArray(result.selected) || !result.selected.length || result.selected.length > MAX_INPUTS ||
+      (plan.exactInputs && result.selected.length !== eligible.size) ||
       new Set(result.selected.map(outpoint)).size !== result.selected.length ||
       result.selected.some(coin => !eligible.has(outpoint(coin)))) {
     throw new Error("The signer returned an invalid coin selection.");
   }
 }
 
-export async function quote({ address, amount, rate, mode, includeUnconfirmed = false }) {
+function manualInputs(wallet, selectedOutpoints) {
+  if (!Array.isArray(selectedOutpoints) || !selectedOutpoints.length || selectedOutpoints.length > MAX_INPUTS)
+    throw new Error("Select between 1 and 50 coins.");
+  if (new Set(selectedOutpoints).size !== selectedOutpoints.length ||
+      selectedOutpoints.some(id => typeof id !== "string" || !OUTPOINT_PATTERN.test(id) || Number(id.slice(65)) >= 0xffffffff))
+    throw new Error("The coin selection includes an invalid or duplicate outpoint.");
+  const coins = selectedOutpoints.map(id => wallet.coins.get(id));
+  if (coins.some((coin, i) => !coin || wallet.reserved.has(selectedOutpoints[i])))
+    throw new Error("A selected coin is no longer available. Update your coin selection.");
+  return coins;
+}
+
+async function checkInputs(wallet, coins, includeUnconfirmed) {
+  const addresses = [...new Set(coins.map(coin => coin.address))];
+  const source = await scanner(wallet);
+  const available = new Map();
+  for (let offset = 0; offset < addresses.length; offset += WATCH_BATCH) {
+    current(wallet);
+    const batch = addresses.slice(offset, offset + WATCH_BATCH);
+    const rows = await source.scan(batch, { fresh: true });
+    for (const [i, row] of rows.entries()) {
+      for (const coin of row.utxos) {
+        const id = outpoint(coin);
+        if (available.has(id)) throw new Error("SHRINCSnet returned conflicting unspent outputs.");
+        available.set(id, { ...coin, address: batch[i] });
+      }
+    }
+  }
+  current(wallet);
+  return coins.map(coin => {
+    const id = outpoint(coin);
+    const latest = available.get(id);
+    if (!latest || latest.address !== coin.address || latest.value !== coin.value || wallet.reserved.has(id)) {
+      flagChanged(wallet, [coin.address]);
+      throw new Error("A selected coin is no longer available. Update your coin selection and review again.");
+    }
+    if (!latest.confirmed && !includeUnconfirmed) {
+      flagChanged(wallet, [coin.address]);
+      throw new Error("A selected coin is unconfirmed. Allow unconfirmed inputs or choose another coin.");
+    }
+    return { ...coin, confirmed: latest.confirmed };
+  });
+}
+
+export async function quote({ address, amount, rate, mode, includeUnconfirmed = false, selectedOutpoints }) {
   const wallet = unlocked();
   if (wallet.syncing) await wallet.syncing;
   current(wallet);
@@ -443,14 +570,18 @@ export async function quote({ address, amount, rate, mode, includeUnconfirmed = 
   try {
     await net.networkStatus();
     current(wallet);
-    const plan = { address, amount, rate, mode, changeIndex, includeUnconfirmed,
-      coins: [...wallet.coins.values()].filter(coin => (coin.confirmed || includeUnconfirmed) && !wallet.reserved.has(outpoint(coin))) };
+    const exactInputs = selectedOutpoints !== undefined;
+    const coins = exactInputs
+      ? await checkInputs(wallet, manualInputs(wallet, selectedOutpoints), includeUnconfirmed)
+      : [...wallet.coins.values()].filter(coin => (coin.confirmed || includeUnconfirmed) && !wallet.reserved.has(outpoint(coin)));
+    const plan = { address, amount, rate, mode, changeIndex, includeUnconfirmed, exactInputs, coins };
     if (!plan.coins.length) throw new Error(includeUnconfirmed ? "An unspent output is required." : "A confirmed unspent output is required.");
     const result = await invoke({ op: "quote", ...plan });
     current(wallet);
     checkSelection(plan, result);
     wallet.plan = { request: plan, expected: result };
-    const pendingInputs = result.selected.filter(item => !wallet.coins.get(outpoint(item))?.confirmed).length;
+    const confirmations = new Map(coins.map(coin => [outpoint(coin), coin.confirmed]));
+    const pendingInputs = result.selected.filter(item => !confirmations.get(outpoint(item))).length;
     return pendingInputs ? { ...result, pendingInputs } : result;
   } finally {
     wallet.busy = false;
@@ -486,11 +617,8 @@ async function completePayment(op, psbt) {
     await net.networkStatus({ fresh: true });
     current(wallet);
     const selected = new Set(expected.selected.map(outpoint));
-    if (expected.selected.some(coin => {
-      const currentCoin = wallet.coins.get(outpoint(coin));
-      return !currentCoin || (!currentCoin.confirmed && !request.includeUnconfirmed) || wallet.reserved.has(outpoint(coin));
-    }))
-      throw new Error("A reviewed input is no longer available. Quote the payment again.");
+    const reviewedCoins = request.coins.filter(coin => selected.has(outpoint(coin)));
+    await checkInputs(wallet, reviewedCoins, request.includeUnconfirmed);
     const first = new Map();
     for (const coin of expected.selected) {
       if (!first.has(coin.txid)) first.set(coin.txid, outpoint(coin));
@@ -555,6 +683,7 @@ export async function publish() {
     selected.forEach(id => wallet.reserved.add(id));
     const txid = await net.broadcast(result.hex, result.txid, () => current(wallet));
     current(wallet);
+    (wallet.submitted ??= new Set()).add(txid);
     wallet.signed = undefined;
     return txid;
   } finally {

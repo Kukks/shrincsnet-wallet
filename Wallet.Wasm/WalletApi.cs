@@ -148,8 +148,9 @@ internal static class WalletApi
         if (recipient == changeScript && amount != 0)
             throw new WalletInputException("Choose a destination distinct from the pending change address.");
 
-        var coins = ReadCoins(request);
-        var plan = Plan(keys, recipient, changeScript, amount, coins, rate, usePq);
+        bool exactInputs = request.TryGetProperty("exactInputs", out var exact) && exact.GetBoolean();
+        var coins = ReadCoins(request, exactInputs);
+        var plan = Plan(keys, recipient, changeScript, amount, coins, rate, usePq, exactInputs);
         string? hex = null;
         string? txid = null;
         string? psbt = null;
@@ -199,7 +200,7 @@ internal static class WalletApi
     }
 
     private static PaymentPlan Plan(SignetKeys keys, Script recipient, Script changeScript, long amount,
-        List<SpendCoin> coins, long rate, bool usePq)
+        List<SpendCoin> coins, long rate, bool usePq, bool exactInputs)
     {
         var transaction = Bitcoin.Instance.Shrincsnet.CreateTransaction();
         transaction.Version = 2;
@@ -215,7 +216,7 @@ internal static class WalletApi
         long total = 0;
         foreach (var coin in coins)
         {
-            if (coin.Value <= inputFee)
+            if (!exactInputs && coin.Value <= inputFee)
                 break;
             if (selected.Count == MaxInputs)
             {
@@ -231,32 +232,34 @@ internal static class WalletApi
             if (total > MaxMoney)
                 throw new WalletInputException("The selected funding amount exceeds the Bitcoin supply.");
 
-            if (amount == 0)
-                continue;
-
-            long feeWithoutChange = transaction.GetVirtualSize() * rate;
-            if (total - amount < feeWithoutChange)
-                continue;
-            var change = transaction.Outputs.Add(Money.Zero, changeScript);
-            int vsize = transaction.GetVirtualSize();
-            long fee = vsize * rate;
-            long changeValue = total - amount - fee;
-            if (changeValue >= change.GetDustThreshold().Satoshi)
-            {
-                change.Value = Money.Satoshis(changeValue);
-                return new(transaction, selected, total, amount, fee, changeValue, vsize);
-            }
-
-            transaction.Outputs.RemoveAt(1);
-            return new(transaction, selected, total, amount, total - amount, 0, transaction.GetVirtualSize());
+            if (!exactInputs && amount != 0 && total - amount >= transaction.GetVirtualSize() * rate)
+                break;
         }
 
         int finalSize = transaction.GetVirtualSize();
         long noChangeFee = finalSize * rate;
-        if (amount != 0 || total - noChangeFee < minimumPayment)
-            throw new WalletInputException("Insufficient funds for the amount and fee using up to 50 spendable inputs.");
-        payment.Value = Money.Satoshis(total - noChangeFee);
-        return new(transaction, selected, total, payment.Value.Satoshi, noChangeFee, 0, finalSize);
+        if (total - noChangeFee < (amount == 0 ? minimumPayment : amount))
+            throw new WalletInputException(exactInputs
+                ? "The selected coins cannot cover the amount and fee."
+                : "Insufficient funds for the amount and fee using up to 50 spendable inputs.");
+        if (amount == 0)
+        {
+            payment.Value = Money.Satoshis(total - noChangeFee);
+            return new(transaction, selected, total, payment.Value.Satoshi, noChangeFee, 0, finalSize);
+        }
+
+        var change = transaction.Outputs.Add(Money.Zero, changeScript);
+        int vsize = transaction.GetVirtualSize();
+        long fee = vsize * rate;
+        long changeValue = total - amount - fee;
+        if (changeValue >= change.GetDustThreshold().Satoshi)
+        {
+            change.Value = Money.Satoshis(changeValue);
+            return new(transaction, selected, total, amount, fee, changeValue, vsize);
+        }
+
+        transaction.Outputs.RemoveAt(1);
+        return new(transaction, selected, total, amount, total - amount, 0, finalSize);
     }
 
     private static TxOut[] ResolvePrevouts(List<SpendCoin> coins, WalletOutput[] outputs)
@@ -364,11 +367,13 @@ internal static class WalletApi
         throw new WalletInputException("Enter a supported tb1q, tb1p or tb1z address.");
     }
 
-    private static List<SpendCoin> ReadCoins(JsonElement request)
+    private static List<SpendCoin> ReadCoins(JsonElement request, bool exactInputs)
     {
         if (!request.TryGetProperty("coins", out var array) || array.ValueKind != JsonValueKind.Array ||
             array.GetArrayLength() > 2000)
             throw new WalletInputException("Select at most 2,000 candidate funding outputs.");
+        if (exactInputs && array.GetArrayLength() > MaxInputs)
+            throw new WalletInputException("Select at most 50 coins.");
 
         var coins = new List<SpendCoin>();
         var seen = new HashSet<OutPoint>();
@@ -430,7 +435,8 @@ internal sealed record WalletReply(bool Ok, string? Error = null, string? Id = n
     string? Address = null, uint? Branch = null, uint? Index = null, string? Root = null, string? ScriptPubKey = null,
     WalletLeafView[]? Leaves = null, int? Weight = null, string[]? PrevoutScripts = null,
     [property: JsonPropertyName("inputDetails")] WalletInputView[]? InputDetails = null,
-    [property: JsonPropertyName("outputs")] WalletOutputView[]? OutputDetails = null);
+    [property: JsonPropertyName("outputs")] WalletOutputView[]? OutputDetails = null,
+    WalletDerivationView? Derivation = null);
 
 internal sealed record SelectedCoin(string Txid, uint Vout);
 

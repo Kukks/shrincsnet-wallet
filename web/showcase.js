@@ -23,7 +23,6 @@ let treeRequest = 0;
 let inspectRequest = 0;
 let snapshotId;
 let addressSignature;
-let pendingSignature;
 
 function node(tag, value = '', className = '') {
   const element = document.createElement(tag);
@@ -127,6 +126,13 @@ function paintTree(row, tree) {
   const commitment = detailBlock('Output script', 'canopy-commitment');
   commitment.append(dataRow('Witness v2 · ' + bytes(tree.scriptPubKey), tree.scriptPubKey));
   treeView.replaceChildren(header, graph, commitment);
+  if (tree.derivation) {
+    const { profile, schnorrPath, shrincsPath } = tree.derivation;
+    const derivation = detailBlock('Key derivation · ' + profile, 'canopy-commitment');
+    derivation.append(dataRow('Schnorr · BIP32', schnorrPath),
+      dataRow('SHRINCS · Hash-only', shrincsPath));
+    treeView.append(derivation);
+  }
 }
 
 async function selectAddress(row, focus = false) {
@@ -195,28 +201,6 @@ function paintAddresses() {
   focusTarget?.focus({ preventScroll: true });
 }
 
-function paintMempool(snapshot) {
-  const pending = (snapshot.activity ?? []).filter(tx => !tx.confirmed);
-  const key = JSON.stringify([pending, snapshot.pending]);
-  if (pendingSignature === key) return;
-  pendingSignature = key;
-  byId('canopy-pending-count').textContent = pending.length ? number.format(pending.length) : '';
-  byId('canopy-mempool-note').textContent = pending.length ? 'Awaiting confirmation on SHRINCSnet.' : 'No pending wallet transactions.';
-  byId('canopy-pending-total').textContent = snapshot.pending ? signedNumber.format(snapshot.pending) + ' sats pending' : '';
-  const fragment = document.createDocumentFragment();
-  for (const tx of pending) {
-    const item = node('li');
-    const button = control('', () => openTransaction(tx.txid), 'canopy-mempool-row');
-    const delta = tx.delta;
-    const label = delta == null ? 'Pending transaction' : delta < 0 ? 'Sent' : delta > 0 ? 'Received' : 'Wallet transfer';
-    button.setAttribute('aria-label', 'Inspect pending transaction ' + tx.txid);
-    button.append(node('strong', label), node('code', brief(tx.txid)), node('span', delta == null ? 'Amount unavailable' : signedNumber.format(delta) + ' sats'));
-    item.append(button);
-    fragment.append(item);
-  }
-  byId('canopy-mempool-list').replaceChildren(fragment);
-}
-
 export function renderShowcase(snapshot) {
   if (snapshotId && snapshotId !== snapshot.id) clearShowcase();
   snapshotId = snapshot.id;
@@ -227,12 +211,10 @@ export function renderShowcase(snapshot) {
     paintAddresses();
     addressSignature = key;
   }
-  paintMempool(snapshot);
   activity = new Map((snapshot.activity ?? []).map(tx => [tx.txid, tx]));
   const walletStatus = activity.get(inspectedTxid);
   const currentStatus = inspectorBody.querySelector('.canopy-tx-status');
   if (walletStatus && currentStatus) currentStatus.textContent = walletStatus.confirmed ? 'Confirmed' : 'In mempool';
-  updateActivityLinks();
   const current = addresses.find(row => row.address === selected);
   const receive = addresses.find(row => row.address === snapshot.address);
   if (!current) selectAddress(receive ?? addresses[0]);
@@ -246,7 +228,6 @@ export function clearShowcase() {
   loadingTree = undefined;
   snapshotId = undefined;
   addressSignature = undefined;
-  pendingSignature = undefined;
   treeRequest++;
   inspectRequest++;
   section.hidden = true;
@@ -254,7 +235,6 @@ export function clearShowcase() {
   filter.value = 'all';
   treeView.replaceChildren();
   rowsView.replaceChildren();
-  byId('canopy-mempool-list').replaceChildren();
   if (inspector.open) inspector.close();
 }
 
@@ -505,18 +485,4 @@ inspector.addEventListener('close', () => {
   inspectRequest++;
   inspectedTxid = undefined;
   inspectorBody.replaceChildren();
-});
-function updateActivityLinks() {
-  for (const link of byId('activity-list').querySelectorAll('a[data-txid]')) {
-    if (link.querySelector('.canopy-activity-inspect')) continue;
-    const hint = node('span', 'Inspect witness', 'canopy-activity-inspect');
-    link.append(hint);
-  }
-}
-
-byId('activity-list').addEventListener('click', event => {
-  const link = event.target.closest('a[data-txid]');
-  if (!link || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
-  event.preventDefault();
-  openTransaction(link.dataset.txid);
 });

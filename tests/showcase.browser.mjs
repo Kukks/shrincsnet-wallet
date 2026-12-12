@@ -47,6 +47,8 @@ try {
   const first = await page.evaluate(async words => {
     const { invoke } = await import('./engine.js');
     const { renderShowcase } = await import('./showcase.js');
+    const { renderDashboard } = await import('./dashboard.js');
+    const { renderCoinControl } = await import('./coins.js');
     const { restore } = await import('./controller.js');
     const session = await restore(words);
     const watched = [];
@@ -60,15 +62,27 @@ try {
       }
     }
     const txid = '11'.repeat(32);
+    const confirmedId = 'a4'.repeat(32);
     const snapshot = {
       id: session.id, address: watched[0].address, watched, pending: 100000,
-      activity: [{ txid, delta: 100000, confirmed: false }, { txid: '22'.repeat(32), delta: null, confirmed: false }]
+      spendable: 180000, mempoolSpendable: 100000,
+      coins: [
+        { txid: confirmedId, vout: 0, value: 180000, confirmed: true, branch: 0, index: 1, address: watched[1].address },
+        { txid, vout: 0, value: 100000, confirmed: false, branch: 0, index: 0, address: watched[0].address }
+      ],
+      activity: [
+        { txid, delta: 100000, confirmed: false },
+        { txid: '22'.repeat(32), delta: null, confirmed: false },
+        { txid: confirmedId, delta: 180000, confirmed: true, time: 1800000000 }
+      ]
     };
     document.querySelector('#welcome').hidden = true;
     document.querySelector('#dashboard').hidden = false;
-    document.querySelector('#balance').textContent = '0';
     document.querySelector('#chain-status').textContent = 'SHRINCSnet test fixture';
+    renderDashboard(snapshot);
+    renderCoinControl(snapshot);
     renderShowcase(snapshot);
+    window.fixtureSnapshot = snapshot;
     const tree = await invoke({ op: 'tree', branch: 0, index: 0 });
     return { tree, destination: watched[1].address };
   }, smokeWords);
@@ -80,6 +94,11 @@ try {
   assert.ok(await tree.getByText('OP_CHECKSHRINCS', { exact: true }).isVisible());
   assert.ok(await tree.getByText('OP_DROP', { exact: true }).isVisible());
   assert.equal(await tree.locator('.canopy-root > code').textContent(), first.tree.root);
+  const derivation = tree.getByText('Key derivation · Canopy v1', { exact: true });
+  await derivation.click();
+  assert.ok(await tree.getByText("m/1212433201'/1'/2'/1850'/0/0", { exact: true }).isVisible());
+  assert.ok(await tree.getByText("m/1212433201'/1'/2'/1850'/0'/0'", { exact: true }).isVisible());
+  await derivation.click();
   await tree.getByText('Script and control proof').last().click();
   assert.ok(await tree.getByText(first.tree.leaves[1].control, { exact: true }).isVisible());
   assert.ok(await tree.locator('.canopy-leaf-pq').getByText(first.tree.leaves[0].hash, { exact: true }).isVisible());
@@ -95,13 +114,22 @@ try {
     const root = document.querySelector('#canopy-tree .canopy-root > code');
     return root && root.textContent !== previous;
   }, first.tree.root);
+  await derivation.click();
+  assert.ok(await tree.getByText("m/1212433201'/1'/2'/1850'/1/19", { exact: true }).isVisible());
+  assert.ok(await tree.getByText("m/1212433201'/1'/2'/1850'/1'/0'", { exact: true }).isVisible());
   await page.getByLabel('Filter watched addresses').selectOption('all');
   await page.getByLabel('Find a watched address').fill('');
   await page.getByRole('button', { name: 'Receive / 0 ' + first.tree.address }).click();
   await tree.getByText(first.tree.root, { exact: true }).waitFor();
 
   assert.ok(await page.getByText('Amount unavailable', { exact: true }).isVisible());
-  assert.ok(await page.getByText('+100,000 sats pending', { exact: true }).isVisible());
+  assert.ok(await page.getByText('100,000 sats unconfirmed', { exact: true }).isVisible());
+  assert.equal(await page.locator('#balance').textContent(), '280,000');
+  await page.getByText('Balance breakdown', { exact: true }).click();
+  assert.ok(await page.locator('#balance-confirmed').getByText('180,000 sats', { exact: true }).isVisible());
+  assert.ok(await page.locator('#balance-unconfirmed').getByText('100,000 sats', { exact: true }).isVisible());
+  if (shots) await page.screenshot({ path: join(shots, 'canopy-balance-breakdown.png') });
+  await page.getByText('Balance breakdown', { exact: true }).click();
   if (shots) await page.screenshot({ path: join(shots, 'canopy-p2mr-desktop.png'), fullPage: true });
 
   const value = Buffer.alloc(8);
@@ -173,15 +201,15 @@ try {
     if (result) return route.fulfill({ json: result, headers });
     return route.abort();
   });
-  await page.evaluate(txid => {
-    const list = document.querySelector('#activity-list');
-    const link = document.createElement('a');
-    link.dataset.txid = txid;
-    link.textContent = 'Received';
-    link.href = 'https://mempool.shrincsnet.com/tx/' + txid;
-    list.append(link);
+  await page.evaluate(async txid => {
+    const { renderDashboard } = await import('./dashboard.js');
+    const { renderShowcase } = await import('./showcase.js');
+    const snapshot = window.fixtureSnapshot;
+    snapshot.activity.push({ txid, delta: 100000, confirmed: true, time: 1800000000 });
+    renderDashboard(snapshot);
+    renderShowcase(snapshot);
   }, faucet.txid);
-  await page.getByRole('link', { name: 'Received', exact: true }).click();
+  await page.getByRole('button', { name: 'Received, +100,000 sats, Confirmed, Inspect witness', exact: true }).click();
   await inspector.getByText('P2WPKH witness', { exact: true }).waitFor();
   await inspector.locator('summary').getByText('ECDSA signature', { exact: true }).waitFor();
   await inspector.locator('summary').getByText('Public key', { exact: true }).waitFor();

@@ -11,6 +11,7 @@ Require(Ok(restore), "Public seed should restore.");
 string id = restore.GetProperty("id").GetString()!;
 Require(id == "3fee447ea6b659223962deecfa78389e" && !restore.TryGetProperty("words", out _),
     "Restore exposes only the deterministic wallet ID.");
+VerifyRecoveryProfile(Words);
 string[] receive = Addresses(0, 10, 2);
 string[] change = Addresses(1, 0, 2);
 Require(receive[0] == "tb1zfq503eduzpnuzw3d4sqj8wagfaxq22hju9gxlssp6za4ej7z7q7qupy0yc",
@@ -161,6 +162,45 @@ var max = Payment("sign", address, 0, "schnorr", [a, b]);
 Require(Ok(max) && max.GetProperty("change").GetInt64() == 0 &&
     max.GetProperty("amount").GetInt64() + max.GetProperty("fee").GetInt64() == 100_000, "Send max spends all selected coins.");
 
+var tinyFunding = tx.Clone();
+tinyFunding.Outputs[1].Value = Money.Satoshis(1);
+var tiny = b with { txid = tinyFunding.GetHash().ToString(), value = 1, raw = tinyFunding.ToHex() };
+Funding[] chosen = [tiny, c];
+var chosenQuote = Payment("quote", address, 25_000, "schnorr", chosen, exactInputs: true);
+Require(Ok(chosenQuote) && chosenQuote.GetProperty("inputs").GetInt32() == 2 &&
+    chosenQuote.GetProperty("total").GetInt64() == 55_001, "Manual payment budgets both selected inputs, including a one-sat coin.");
+var chosenDraft = Payment("exportPsbt", address, 25_000, "schnorr", chosen, exactInputs: true);
+var chosenSigned = Payment("sign", address, 25_000, "schnorr", chosen, exactInputs: true);
+Require(Ok(chosenDraft) && Ok(chosenSigned), "Export and sign with the exact selected coins.");
+foreach (string field in new[] { "amount", "fee", "total", "change", "vsize", "inputs", "selected" })
+    Require(chosenQuote.GetProperty(field).GetRawText() == chosenSigned.GetProperty(field).GetRawText() &&
+        chosenDraft.GetProperty(field).GetRawText() == chosenSigned.GetProperty(field).GetRawText(),
+        "Manual selection must survive quote, export and signing.");
+var chosenTx = Transaction.Parse(chosenSigned.GetProperty("hex").GetString()!, network);
+Require(chosenTx.Inputs.Select(input => input.PrevOut).SequenceEqual(
+    new[] { new OutPoint(txB.GetHash(), c.vout), new OutPoint(tinyFunding.GetHash(), tiny.vout) }),
+    "The signed transaction contains precisely the reviewed outpoints.");
+Require(PSBT.Parse(chosenDraft.GetProperty("psbt").GetString()!, network).GetGlobalTransaction().GetHash() == chosenTx.GetHash(),
+    "The draft preserves the reviewed transaction.");
+string chosenPsbt = chosenSigned.GetProperty("psbt").GetString()!;
+Require(Payment("importPsbt", address, 25_000, "schnorr", chosen, chosenPsbt, exactInputs: true).GetProperty("hex").GetString() ==
+    chosenTx.ToHex(), "PSBT import preserves the exact selected transaction.");
+Require(!Ok(Payment("importPsbt", address, 25_000, "schnorr", [a, c], chosenPsbt, exactInputs: true)),
+    "Reject a PSBT signed with a different set of coins.");
+var chosenMax = Payment("quote", address, 0, "schnorr", chosen, exactInputs: true);
+Require(Ok(chosenMax) && chosenMax.GetProperty("inputs").GetInt32() == 2 &&
+    chosenMax.GetProperty("change").GetInt64() == 0 &&
+    chosenMax.GetProperty("amount").GetInt64() + chosenMax.GetProperty("fee").GetInt64() == 55_001,
+    "Send max spends the exact selected set.");
+Require(!Ok(Payment("quote", address, 55_001, "schnorr", chosen, exactInputs: true)),
+    "Manual selection fails when its total cannot cover fees.");
+Require(!Ok(Payment("quote", address, 25_000, "schnorr", Enumerable.Repeat(a, 51).ToArray(), exactInputs: true)),
+    "Reject manual selection above the input count limit.");
+var sharedFunding = Payment("sign", address, 25_000, "schnorr", [b with { raw = null }, a], exactInputs: true);
+Require(Ok(sharedFunding) && Transaction.Parse(sharedFunding.GetProperty("hex").GetString()!, network).Inputs
+    .Select(input => input.PrevOut).SequenceEqual(new[] { new OutPoint(tx.GetHash(), a.vout), new OutPoint(tx.GetHash(), b.vout) }),
+    "Sign both selected outputs in stable order when they share one raw funding transaction.");
+
 Require(!Ok(Payment("sign", address, 50_000, "schnorr", [a with { value = 60_000 }])), "Reject a funding amount mismatch.");
 Require(!Ok(Payment("sign", address, 50_000, "schnorr", [a with { raw = rawB }])), "Reject a funding transaction hash mismatch.");
 Require(!Ok(Payment("sign", address, 50_000, "schnorr", [a with { index = 9 }])), "Reject an output derivation mismatch.");
@@ -187,10 +227,39 @@ static JsonElement Call(object request)
 }
 
 static bool Ok(JsonElement result) => result.GetProperty("ok").GetBoolean();
+
+static void VerifyRecoveryProfile(string words)
+{
+    using var stream = typeof(Funding).Assembly.GetManifestResourceStream("Canopy.RecoveryV1Vectors.json")!;
+    using var vectors = JsonDocument.Parse(stream);
+    JsonElement fixture = vectors.RootElement;
+    Require(fixture.GetProperty("mnemonic").GetString() == words, "The recovery vectors use the public BIP39 fixture.");
+    foreach (var output in fixture.GetProperty("outputs").EnumerateArray())
+    {
+        int branch = output.GetProperty("branch").GetInt32();
+        int index = output.GetProperty("index").GetInt32();
+        var tree = Call(new { op = "tree", branch, index });
+        var derivation = tree.GetProperty("derivation");
+        var leaves = tree.GetProperty("leaves");
+        Check(derivation, "profile", fixture, "profile");
+        Check(derivation, "schnorrPath", output, "schnorrPath");
+        Check(derivation, "shrincsPath", output, "shrincsPath");
+        Check(tree, "address", output, "address");
+        Check(tree, "root", output, "root");
+        Check(leaves[0], "script", output, "schnorrScript");
+        Check(leaves[1], "script", output, "shrincsScript");
+    }
+    Console.WriteLine("Canopy v1 recovery vectors match the two paths, leaf scripts, roots and addresses.");
+
+    static void Check(JsonElement actual, string field, JsonElement expected, string vectorField) =>
+        Require(actual.GetProperty(field).GetString() == expected.GetProperty(vectorField).GetString(),
+            $"The recovery profile changed {vectorField}.");
+}
+
 static string[] Addresses(int branch, int start, int count) =>
     Call(new { op = "addresses", branch, start, count }).GetProperty("addresses").EnumerateArray().Select(a => a.GetString()!).ToArray();
-static JsonElement Payment(string op, string address, long amount, string mode, Funding[] coins, string? psbt = null) =>
-    Call(new { op, address, amount, mode, coins, psbt, rate = 2, changeIndex = 1 });
+static JsonElement Payment(string op, string address, long amount, string mode, Funding[] coins, string? psbt = null,
+    bool exactInputs = false) => Call(new { op, address, amount, mode, coins, psbt, exactInputs, rate = 2, changeIndex = 1 });
 static bool VerifyInputs(Transaction transaction, TxOut[] prevouts)
 {
     var validator = transaction.CreateValidator(prevouts);

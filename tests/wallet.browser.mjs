@@ -83,6 +83,26 @@ async function mockExplorer(page) {
   });
 }
 
+function walletRecord(page) {
+  return page.evaluate(() => new Promise((resolve, reject) => {
+    const request = indexedDB.open('shrincsnet-wallet', 1);
+    request.onerror = () => reject(request.error);
+    request.onsuccess = () => {
+      const db = request.result;
+      const read = db.transaction('vault', 'readonly').objectStore('vault').get('wallet');
+      read.onerror = () => reject(read.error);
+      read.onsuccess = () => {
+        const record = read.result;
+        if (!record) resolve(null);
+        else resolve({ mode: record.mode, extractable: record.key?.extractable ?? null,
+          hasCiphertext: record.data instanceof ArrayBuffer || typeof record.value === 'string',
+          fields: Object.keys(record).sort() });
+      };
+      db.close();
+    };
+  }));
+}
+
 try {
   const page = await browser.newPage({viewport: {width: 1440, height: 960} });
   page.on('pageerror', error => errors.push(error.message));
@@ -102,12 +122,15 @@ try {
   }
   await create.click();
   await page.getByRole('heading', {name: 'Wallet overview'}).waitFor();
-  await page.getByText('Session only', {exact: false}).waitFor();
   if (process.env.CANOPY_SHOTS) {
     await page.screenshot({path: join(process.env.CANOPY_SHOTS, 'canopy-one-click.png'), fullPage: true});
   }
   assert.equal(await page.getByRole('dialog').isVisible(), false);
   assert.equal(await page.evaluate(() => localStorage.getItem('shrincsnet-wallet:v1')), null);
+  assert.deepEqual(await walletRecord(page), {
+    mode: 'demo', extractable: false, hasCiphertext: true,
+    fields: ['data', 'id', 'iv', 'key', 'mode', 'version']
+  });
   await page.getByRole('button', {name: 'Settings'}).click();
   await page.getByRole('button', {name: 'Show recovery phrase'}).click();
   await page.getByText('Reveal 12 recovery words', {exact: true}).click();
@@ -115,24 +138,37 @@ try {
   const words = await page.locator('.words li').allTextContents();
   assert.equal(words.length, 12);
   await page.getByRole('button', {name: 'Close dialog'}).click();
+  await page.reload();
+  await page.getByRole('heading', {name: 'Wallet overview'}).waitFor();
+  assert.equal(await page.getByRole('button', {name: 'Unlock wallet'}).isVisible(), false);
   await page.getByRole('button', {name: 'Settings'}).click();
-  await page.getByRole('button', {name: 'Save encrypted wallet'}).click();
+  await page.getByRole('button', {name: 'Show recovery phrase'}).click();
+  await page.getByText('Reveal 12 recovery words', {exact: true}).click();
+  await page.locator('.words li').first().waitFor();
+  assert.deepEqual(await page.locator('.words li').allTextContents(), words);
+  await page.getByRole('button', {name: 'Close dialog'}).click();
+  await page.getByRole('button', {name: 'Settings'}).click();
+  await page.getByRole('button', {name: 'Set wallet password'}).click();
 
   const password = 'Canopy integration test only';
   await page.getByLabel(/Wallet password/).fill(password);
   await page.getByLabel('Confirm password').fill(password);
-  await page.getByRole('button', {name: 'Save encrypted wallet'}).click();
+  await page.getByRole('button', {name: 'Set wallet password'}).click();
+  await page.getByText('Password protection enabled.').waitFor();
   await page.getByRole('heading', {name: 'Wallet overview'}).waitFor();
   const stored = await page.evaluate(() => JSON.stringify(localStorage));
   assert.ok(!stored.includes(words.join(' ')));
   assert.ok(!stored.includes(password));
+  assert.deepEqual(await walletRecord(page), {
+    mode: 'password', extractable: null, hasCiphertext: true,
+    fields: ['id', 'mode', 'value', 'version']
+  });
   await page.getByText('120,000', {exact: true}).waitFor();
   await page.reload();
   await page.getByRole('button', {name: 'Unlock wallet'}).click();
   await page.getByLabel('Wallet password').fill(password);
   await page.getByRole('button', {name: 'Unlock', exact: true}).click();
   await page.getByText('120,000', {exact: true}).waitFor();
-  await page.getByRole('heading', {name: 'Two ways to spend'}).waitFor();
   await page.getByRole('button', {name: 'Receive', exact: true}).click();
   await page.getByRole('img', {name: /QR code/}).locator('svg').waitFor();
   if (process.env.CANOPY_SHOTS) {
@@ -227,9 +263,74 @@ try {
   await recovered.getByRole('heading', {name: 'Wallet overview'}).waitFor();
   const recoveredStorage = await recovered.evaluate(() => JSON.stringify(localStorage));
   assert.ok(!recoveredStorage.includes(words.join(' ')));
+  await recovered.reload();
+  await recovered.getByRole('heading', {name: 'Wallet overview'}).waitFor();
+  assert.equal((await walletRecord(recovered)).mode, 'demo');
+  await recovered.getByRole('button', {name: 'Settings'}).click();
+  await recovered.getByRole('button', {name: 'Close wallet'}).click();
+  await recovered.getByRole('button', {name: 'Reopen test wallet'}).click();
+  await recovered.getByRole('heading', {name: 'Wallet overview'}).waitFor();
+  await recovered.getByRole('button', {name: 'Settings'}).click();
+  await recovered.getByRole('button', {name: 'Remove wallet from browser'}).click();
+  await recovered.getByRole('button', {name: 'Remove wallet', exact: true}).click();
+  await recovered.getByRole('button', {name: 'Create test wallet'}).waitFor();
+  assert.equal(await walletRecord(recovered), null);
+  await recovered.reload();
+  await recovered.getByRole('button', {name: 'Create test wallet'}).waitFor();
+  const initialSave = await recovered.evaluate(async phrase => {
+    const vault = await import('./demo-vault.js');
+    const attempts = await Promise.allSettled([vault.save(phrase), vault.save(phrase)]);
+    return attempts.map(attempt => attempt.status).sort();
+  }, words.join(' '));
+  assert.deepEqual(initialSave, ['fulfilled', 'rejected']);
+  await recovered.evaluate(() => new Promise((resolve, reject) => {
+    const request = indexedDB.open('shrincsnet-wallet', 1);
+    request.onerror = () => reject(request.error);
+    request.onsuccess = () => {
+      const db = request.result;
+      const tx = db.transaction('vault', 'readwrite');
+      tx.oncomplete = () => { db.close(); resolve(); };
+      tx.onabort = () => { db.close(); reject(tx.error); };
+      tx.objectStore('vault').put({ version: 42 }, 'wallet');
+    };
+  }));
+  await recovered.reload();
+  await recovered.getByText('The saved test wallet is damaged.', {exact: true}).waitFor();
+  assert.equal(await recovered.getByRole('button', {name: 'Create test wallet'}).isVisible(), false);
+  await recovered.getByRole('button', {name: 'Settings'}).click();
+  await recovered.getByRole('button', {name: 'Remove wallet from browser'}).click();
+  await recovered.getByRole('button', {name: 'Remove wallet', exact: true}).click();
+  await recovered.getByRole('button', {name: 'Create test wallet'}).waitFor();
   await recovered.close();
+  const legacy = await browser.newPage();
+  await mockExplorer(legacy);
+  await legacy.goto(url);
+  await legacy.evaluate(async ({ words, password }) => {
+    const vault = await import('./vault.js');
+    await vault.save(words.join(' '), password);
+  }, {words, password});
+  await legacy.reload();
+  await legacy.getByRole('button', {name: 'Unlock wallet'}).click();
+  await legacy.getByLabel('Wallet password').fill(password);
+  await legacy.getByRole('button', {name: 'Unlock', exact: true}).click();
+  await legacy.getByRole('heading', {name: 'Wallet overview'}).waitFor();
+  await legacy.close();
+  const temporary = await browser.newPage();
+  await temporary.addInitScript(() => {
+    IDBFactory.prototype.open = () => { throw new DOMException('Storage blocked', 'SecurityError'); };
+  });
+  await mockExplorer(temporary);
+  await temporary.goto(url);
+  await temporary.getByText('Browser storage is unavailable.', {exact: false}).waitFor();
+  await temporary.getByRole('button', {name: 'Restore a test wallet'}).click();
+  await temporary.getByLabel('Your 12 recovery words').fill(words.join(' '));
+  await temporary.getByRole('button', {name: 'Restore wallet', exact: true}).click();
+  await temporary.getByText('Session only', {exact: false}).waitFor();
+  await temporary.reload();
+  await temporary.getByRole('button', {name: 'Create test wallet'}).waitFor();
+  await temporary.close();
   assert.deepEqual(errors, []);
-  console.log('Canopy Chromium integration passed. Encrypted reload, receiving QR, watch-only descriptors, PSBT import and export, two signing routes, and one intercepted broadcast.');
+  console.log('Canopy Chromium integration passed. Automatic reopen, password upgrade, legacy unlock, removal, receiving QR, watch-only descriptors, PSBT import and export, two signing routes, and one intercepted broadcast.');
 } finally {
   await browser.close();
   await new Promise(resolve => server.close(resolve));

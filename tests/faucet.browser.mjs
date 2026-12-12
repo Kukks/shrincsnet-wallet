@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
-import { extname, relative, resolve } from "node:path";
+import { extname, join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
 const modulePath = process.env.WALLET_PLAYWRIGHT_MODULE;
@@ -72,7 +72,8 @@ function reply(method, params) {
 
 const browser = await chromium.launch({ executablePath: process.env.CANOPY_CHROMIUM });
 try {
-  const page = await browser.newPage();
+  const shots = process.env.CANOPY_SHOWCASE_SHOTS;
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
   const pageErrors = [];
   page.on("pageerror", error => pageErrors.push(error.message));
   await page.routeWebSocket("wss://shrincsnet.com/electrum-websocket", ws => {
@@ -111,6 +112,8 @@ try {
   assert.equal(evidence.subscriptions.size, 40);
   assert.ok(evidence.batches.some(batch => batch.length === 40 && batch.every(method => method === "blockchain.scripthash.subscribe")));
   assert.equal(evidence.rows, 0);
+  const toast = page.locator("#payment-toast");
+  assert.equal(await toast.isVisible(), false);
 
   await page.getByRole("button", { name: "Receive", exact: true }).click();
   receivingAddress = await page.locator("#wallet-dialog .address").textContent();
@@ -122,19 +125,47 @@ try {
   socket.send(JSON.stringify({ jsonrpc: "2.0", method: "blockchain.scripthash.subscribe", params: [fundedHash, txStatus(height)] }));
   await page.locator(".receive-payment").getByText("Received 50,000,000 sats").waitFor();
   await page.locator(".receive-payment").getByText(/Awaiting confirmation/).waitFor();
-  await page.locator("#pending").getByText("50,000,000 sats incoming · In mempool").waitFor();
-  assert.equal(await page.locator("#balance").textContent(), "0");
+  await page.locator("#pending").getByText("50,000,000 sats unconfirmed").waitFor();
+  assert.equal(await page.locator("#balance").textContent(), "50,000,000");
+  await toast.getByText("Payment received").waitFor();
+  await toast.getByText("+50,000,000 sats · Awaiting confirmation", { exact: true }).waitFor();
+  assert.equal(await toast.evaluate(node => node.matches(":popover-open")), true);
+  if (shots) await page.screenshot({ path: join(shots, "canopy-payment-notification.png") });
+  await page.getByRole("button", { name: "Dismiss payment notification" }).click();
+  await toast.waitFor({ state: "hidden" });
+  assert.equal(await page.getByRole("dialog", { name: "Receive test coins" }).isVisible(), true);
+  assert.equal(await page.locator("#wallet-dialog .address").textContent(), receivingAddress);
+  const activity = page.locator("#activity");
+  const row = activity.locator("button[data-pending]");
+  await row.waitFor();
+  assert.equal(await row.getAttribute("aria-label"), "Received, +50,000,000 sats, In mempool, Inspect witness");
+  const aboveFold = await row.evaluate(node => node.getBoundingClientRect().bottom <= innerHeight);
+  assert.equal(aboveFold, true);
+  assert.equal(await page.getByRole("heading", { name: "Mempool", exact: true }).count(), 0);
+  assert.equal(await page.locator("#balance-confirmed").textContent(), "0 sats");
+  assert.equal(await page.locator("#balance-unconfirmed").textContent(), "50,000,000 sats");
+  await page.setViewportSize({ width: 390, height: 844 });
+  assert.equal(await row.evaluate(node => node.getBoundingClientRect().bottom <= innerHeight), true);
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 390);
+  await page.setViewportSize({ width: 1440, height: 900 });
 
   height = 2040;
   socket.send(JSON.stringify({ jsonrpc: "2.0", method: "blockchain.scripthash.subscribe", params: [fundedHash, txStatus(height)] }));
+  await toast.getByText("Payment confirmed", { exact: true }).waitFor();
   await page.locator(".receive-payment").getByText(/Confirmed/).waitFor();
   await page.locator("#balance").getByText("50,000,000").waitFor();
   await page.locator("#pending").waitFor({ state: "hidden" });
   assert.equal(await page.locator("#wallet-dialog .address").textContent(), receivingAddress);
   await page.getByRole("button", { name: "Close dialog" }).click();
+  await activity.getByRole("button", { name: /Received, \+50,000,000 sats, Confirmed, Inspect witness/ }).waitFor();
+  assert.equal(await activity.locator("#activity-list li").count(), 1);
+  await page.reload();
+  await activity.getByRole("button", { name: /Received, \+50,000,000 sats, Confirmed, Inspect witness/ }).waitFor();
+  assert.equal(await toast.isVisible(), false);
+  evidence.closed = false;
   await page.getByRole("button", { name: "Settings" }).click();
-  await page.getByRole("button", { name: "Lock wallet" }).click();
-  await page.getByRole("button", { name: "Create test wallet" }).waitFor();
+  await page.getByRole("button", { name: "Close wallet" }).click();
+  await page.getByRole("button", { name: "Reopen test wallet" }).waitFor();
   assert.equal(evidence.closed, true);
   assert.deepEqual(pageErrors, []);
   console.log("Batched Electrum discovery, mempool update, confirmation, and lock verified in Chromium.");

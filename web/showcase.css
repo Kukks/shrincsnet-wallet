@@ -21,7 +21,6 @@
 .canopy-lab-header,
 .canopy-lab-title,
 .canopy-watch-header,
-.canopy-mempool-header,
 .canopy-stack-heading {
   display: flex;
   align-items: center;
@@ -76,7 +75,6 @@
 }
 .canopy-tree code,
 .canopy-address-row > code,
-.canopy-mempool-row > code,
 #canopy-inspector code { font: 12px/1.45 var(--lab-mono, "Cascadia Mono", Consolas, monospace); }
 .canopy-tree-context code,
 .canopy-data-row code,
@@ -243,8 +241,7 @@
   overflow: hidden;
   white-space: nowrap;
 }
-#canopy-addresses,
-#canopy-mempool-list {
+#canopy-addresses {
   list-style: none;
   padding: 0;
   margin: 0;
@@ -277,42 +274,6 @@
 .canopy-incoming { color: #63521f; }
 .canopy-state { font-size: 14px; padding: 12px 0; margin: 0; }
 .canopy-tree .canopy-state { color: var(--lab-muted); }
-.canopy-mempool {
-  margin-top: 14px;
-  background: #f8fbf6;
-  border: 1px solid #ceded1;
-  border-radius: 15px;
-  padding: 14px clamp(16px, 3vw, 25px);
-}
-.canopy-mempool h2 { margin: 0 0 2px; font-size: 19px; line-height: 1.25; display: flex; gap: 7px; align-items: center; }
-#canopy-pending-count {
-  font: 11px/1.3 var(--lab-mono);
-  background: #f1e4bb;
-  border-radius: 5px;
-  padding: 3px 6px;
-  color: #4b3d19;
-}
-#canopy-pending-count:empty { display: none; }
-.canopy-mempool p { margin: 0; }
-#canopy-pending-total { color: #5e4d1f; font-size: 14px; font-weight: 700; text-align: right; }
-.canopy-mempool-row {
-  display: grid;
-  grid-template-columns: 1fr 1.4fr auto;
-  align-items: center;
-  width: 100%;
-  gap: 7px;
-  min-height: 42px;
-  text-align: left;
-  border: 0;
-  border-top: 1px solid var(--line);
-  padding: 6px 1px;
-  background: transparent;
-  color: var(--ink);
-  font-size: 12px;
-}
-.canopy-mempool-row:hover { background: #eef4ea; }
-.canopy-mempool-row > span { text-align: right; }
-#canopy-mempool-list:not(:empty) { margin-top: 10px; }
 #canopy-inspector {
   --lab-mono: "Cascadia Mono", Consolas, monospace;
   --bar-pq: #997126;
@@ -421,8 +382,6 @@
   .canopy-leaf .canopy-op code { font-size: 10px; }
   .canopy-leaf .canopy-copy { margin-left: auto; }
   .canopy-leaf .canopy-data-row { flex-wrap: wrap; }
-  .canopy-mempool-row { grid-template-columns: 1fr auto; }
-  .canopy-mempool-row > code { display: none; }
   .canopy-input > summary { grid-template-columns: auto auto minmax(0, 1fr); }
   .canopy-input > summary > code { grid-column: 2 / -1; }
 }
@@ -438,16 +397,6 @@
   font-size: 12px;
   margin: 8px 0;
   line-height: 1.45;
-}
-#activity-list a[data-txid] { display: inline-flex; gap: 5px 9px; flex-wrap: wrap; align-items: center; }
-#activity-list .canopy-activity-inspect {
-  display: inline-block;
-  color: #37624c;
-  text-decoration: none;
-  background: #e6efe6;
-  padding: 2px 6px;
-  border-radius: 4px;
-  font-size: 11px;
 }
 .canopy-proof-diagram {
   display: grid;

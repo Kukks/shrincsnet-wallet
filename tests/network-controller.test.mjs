@@ -105,8 +105,8 @@ test("create, sync, quote, verify prevouts, publish explicitly, lock and recover
     }
   };
 
-  assert.deepEqual(await controller.init(), { saved: false });
-  assert.deepEqual(await controller.create(), { words, id });
+  assert.deepEqual(await controller.init(), { saved: null, storageUnavailable: true });
+  assert.deepEqual(await controller.create(), { id, saved: null, storageUnavailable: true });
   assert.equal(await controller.receiveAddress(), address(0, 0));
   assert.equal(await controller.backup(), words);
   assert.deepEqual(await controller.watchDescriptors(),
@@ -135,6 +135,11 @@ test("create, sync, quote, verify prevouts, publish explicitly, lock and recover
   assert.equal(submits, 0);
   assert.equal(await controller.publish(), txid);
   assert.equal(submits, 1);
+  const reserved = await controller.sync();
+  assert.equal(reserved.reservedConfirmed, 10_000);
+  assert.equal(reserved.reservedUnconfirmed, 0);
+  assert.equal(reserved.spendable, 0);
+  assert.deepEqual(reserved.coins, []);
   await assert.rejects(controller.quote(payment), /confirmed unspent output/);
   await controller.lock();
   await assert.rejects(controller.backup(), /Unlock/);
@@ -166,7 +171,7 @@ test("create, sync, quote, verify prevouts, publish explicitly, lock and recover
   await assert.rejects(controller.nextAddress(), /address limit/);
   await assert.rejects(controller.quote(payment), /change address/);
   await controller.reset();
-  assert.equal((await controller.init()).saved, false);
+  assert.equal((await controller.init()).saved, null);
 });
 
 test("mempool inputs are opt-in and confirmation updates only the changed watched address", { timeout: 5000 }, async () => {
@@ -178,6 +183,7 @@ test("mempool inputs are opt-in and confirmation updates only the changed watche
   const calls = [];
   const empty = { used: false, confirmed: 0, pending: 0, history: [], utxos: [] };
   globalThis.walletTest = {
+    exists: () => false,
     async invoke(req) {
       if (req.op === "create") return { words, id };
       if (req.op === "lock") return {};
@@ -234,6 +240,85 @@ test("mempool inputs are opt-in and confirmation updates only the changed watche
     assert.equal(chainChecks, beforeConfirmation);
     assert.deepEqual(calls.map(batch => batch.length), [40, 1, 1]);
     assert.deepEqual(calls.at(-1), [address(0, 0)]);
+  } finally {
+    await controller.lock();
+  }
+});
+
+test("manual coin control preserves exact inputs and rejects stale or unapproved coins", async () => {
+  const values = new Map();
+  globalThis.localStorage = { getItem: key => values.get(key) ?? null, setItem: (key, value) => values.set(key, value) };
+  let spent = false;
+  let confirmed = false;
+  let returnSubset = false;
+  const requests = [];
+  const empty = { used: false, confirmed: 0, pending: 0, history: [], utxos: [] };
+  const first = { txid: funding, vout: 0, value: 3_000, confirmed: true };
+  const other = { txid: funding, vout: 1, value: 7_000, confirmed: true };
+  const second = { txid: "44".repeat(32), vout: 2, value: 2_000 };
+  const selectedOutpoints = [first, second].map(coin => coin.txid + ":" + coin.vout);
+  const selected = [first, second].map(({ txid, vout }) => ({ txid, vout }));
+  const quote = { amount: 1_000, fee: 100, change: 3_900, total: 5_000, vsize: 100, inputs: 2, selected };
+  Object.assign(globalThis.walletTest, {
+    async invoke(req) {
+      if (req.op === "create") return { words, id };
+      if (req.op === "lock") return {};
+      if (req.op === "addresses") return { addresses: Array.from({ length: req.count }, (_, i) => address(req.branch, req.start + i)) };
+      assert.equal(req.exactInputs, true);
+      assert.deepEqual(req.coins.map(({ txid, vout }) => txid + ":" + vout), selectedOutpoints);
+      requests.push(req);
+      if (req.op === "quote") return returnSubset ? { ...quote, selected: [selected[0]] } : quote;
+      if (req.op === "sign") return { ...quote, hex, txid, psbt };
+      throw new Error("Unexpected engine action " + req.op);
+    },
+    networkStatus: async () => ({ height: 1850 }),
+    getRawTx: async () => hex,
+    openWalletScanner: async () => ({
+      live: true, height: 1850, connection: 1, refresh: async () => {},
+      async scan(targets) {
+        return targets.map(target => target === address(0, 0) ? {
+          ...empty, used: true, confirmed: 10_000, utxos: [first, other]
+        } : target === address(0, 1) && !spent ? {
+          ...empty, used: true, confirmed: confirmed ? 2_000 : 0, pending: confirmed ? 0 : 2_000,
+          utxos: [{ ...second, confirmed }]
+        } : empty);
+      }
+    })
+  });
+  try {
+    await controller.create();
+    const snapshot = await controller.sync();
+    assert.deepEqual(snapshot.coins, [
+      { ...first, address: address(0, 0), branch: 0, index: 0 },
+      { ...other, address: address(0, 0), branch: 0, index: 0 },
+      { ...second, confirmed: false, address: address(0, 1), branch: 0, index: 1 }
+    ]);
+    assert.equal(snapshot.reservedConfirmed + snapshot.reservedUnconfirmed, 0);
+    await assert.rejects(controller.quote({ ...payment, selectedOutpoints: [] }), /between 1 and 50 coins/);
+    await assert.rejects(controller.quote({ ...payment, selectedOutpoints: [selectedOutpoints[0], selectedOutpoints[0]] }), /duplicate/);
+    await assert.rejects(controller.quote({ ...payment, selectedOutpoints: [funding + ":4294967295"] }), /invalid/);
+    await assert.rejects(controller.quote({ ...payment, selectedOutpoints: [funding + ":3"] }), /no longer available/);
+    await assert.rejects(controller.quote({ ...payment, selectedOutpoints }), /unconfirmed/);
+
+    returnSubset = true;
+    await assert.rejects(controller.quote({ ...payment, selectedOutpoints, includeUnconfirmed: true }), /invalid coin selection/);
+    returnSubset = false;
+    const reviewed = await controller.quote({ ...payment, selectedOutpoints, includeUnconfirmed: true });
+    assert.equal(reviewed.pendingInputs, 1);
+    spent = true;
+    await assert.rejects(controller.sign(), /no longer available/);
+    await assert.rejects(controller.quote({ ...payment, selectedOutpoints, includeUnconfirmed: true }), /no longer available/);
+    assert.equal(requests.filter(req => req.op === "sign").length, 0);
+
+    spent = false;
+    confirmed = true;
+    const confirmedQuote = await controller.quote({ ...payment, selectedOutpoints });
+    assert.deepEqual(confirmedQuote, quote);
+    confirmed = false;
+    await assert.rejects(controller.sign(), /unconfirmed/);
+    confirmed = true;
+    assert.deepEqual(await controller.sign(), { txid, hex, psbt });
+    assert.equal(requests.filter(req => req.op === "sign").length, 1);
   } finally {
     await controller.lock();
   }

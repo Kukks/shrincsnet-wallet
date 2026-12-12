@@ -1,0 +1,36 @@
+{
+  "profile": "Canopy v1",
+  "mnemonic": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+  "outputs": [
+    {
+      "branch": 0,
+      "index": 0,
+      "schnorrPath": "m/1212433201'/1'/2'/1850'/0/0",
+      "shrincsPath": "m/1212433201'/1'/2'/1850'/0'/0'",
+      "address": "tb1zcunp3f3n66x26ypenyqherzux0shnt5ew0a7m4jm7r6lxsqgrv0s7q6cnx",
+      "root": "c72618a633d68cad103999017c8c5c33e179ae9973fbedd65bf0f5f340081b1f",
+      "schnorrScript": "20afd87c672254358f8deca2a2f29520e0d7b58184663eef7adfea2d77f19965b8ac",
+      "shrincsScript": "206a5ad035425a18c49d0c18a950aaec849a1d9b7923970fe43756f8aacff42a317530cc24f9bab5c8783736806408d3010751e75ef90ca89d38585c64e0ffd4f10e6086dd15177bb878d712df0e852994b4e8d2"
+    },
+    {
+      "branch": 0,
+      "index": 10,
+      "schnorrPath": "m/1212433201'/1'/2'/1850'/0/10",
+      "shrincsPath": "m/1212433201'/1'/2'/1850'/0'/0'",
+      "address": "tb1zfq503eduzpnuzw3d4sqj8wagfaxq22hju9gxlssp6za4ej7z7q7qupy0yc",
+      "root": "4828f8e5bc1067c13a2dac0123bba84f4c052af2e1506fc201d0bb5ccbc2f03c",
+      "schnorrScript": "201b69b3c7c0b2bc401fa4dfbd0550fa9ff9632dd822eb01679ebd7997bfb37421ac",
+      "shrincsScript": "20d29cbaad6ff1f2bc8c191a54a046d5bce56fa913bfd430c85d90ea38732a404f7530cc24f9bab5c8783736806408d3010751e75ef90ca89d38585c64e0ffd4f10e6086dd15177bb878d712df0e852994b4e8d2"
+    },
+    {
+      "branch": 1,
+      "index": 0,
+      "schnorrPath": "m/1212433201'/1'/2'/1850'/1/0",
+      "shrincsPath": "m/1212433201'/1'/2'/1850'/1'/0'",
+      "address": "tb1zfj7qa44kl42hvxupzzt6kv8gsftcndmzm4kf7ntp98j925pztypqnsy0jm",
+      "root": "4cbc0ed6b6fd55761b811097ab30e8825789b762dd6c9f4d6129e45550225902",
+      "schnorrScript": "203673afa7699a1e0cf605e42a962f45d95a57b89c5060b8f58df3a82485358595ac",
+      "shrincsScript": "202f285c281f48369ccc8e4d1af311240aaaa1453140bd25ecae672bede22208937530857cfed92eae7121dc8d3401405a0a1ea9eda1b4caa907b944ec70da10b7f251e57c2018d232de5146bb1e4c2175ce08d2"
+    }
+  ]
+}

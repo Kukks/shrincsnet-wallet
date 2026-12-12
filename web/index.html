@@ -11,6 +11,8 @@
   <link rel="icon" href="./assets/canopy.svg" type="image/svg+xml">
   <link rel="stylesheet" href="./styles.css">
   <link rel="stylesheet" href="./showcase.css">
+  <link rel="stylesheet" href="./dashboard.css">
+  <link rel="stylesheet" href="./coins.css">
   <script type="module" src="./app.js"></script>
 </head>
 <body>
@@ -48,13 +50,26 @@
       <div class="dashboard-head"><div><p class="kicker">YOUR TEST WALLET</p><h1 id="dashboard-title">Wallet overview</h1></div><button id="refresh" class="secondary" type="button">Refresh balance</button></div>
       <div class="dashboard-grid">
         <div class="wallet-card">
-          <div class="wallet-card-top"><span>Available balance</span><span id="chain-status" class="wallet-status">Checking connection</span></div>
+          <div class="wallet-card-top"><span>Wallet balance</span><span id="chain-status" class="wallet-status">Checking connection</span></div>
           <p class="balance"><span id="balance">—</span> <small>sats</small></p>
-          <p id="pending" class="pending" hidden></p>
+          <details class="balance-details" id="balance-details" hidden>
+            <summary><span>Balance breakdown</span><span id="pending" class="balance-pending" hidden></span></summary>
+            <dl>
+              <div><dt>Confirmed and available</dt><dd id="balance-confirmed"></dd></div>
+              <div><dt>Unconfirmed outputs</dt><dd id="balance-unconfirmed"></dd></div>
+              <div id="balance-reserved-row" hidden><dt>Committed to a submitted payment</dt><dd id="balance-reserved"></dd></div>
+            </dl>
+            <p id="balance-outgoing" hidden></p>
+          </details>
           <div class="wallet-actions"><button type="button" id="receive" class="inverse">Receive</button><button type="button" id="send" class="outline">Send test coins</button></div>
         </div>
-        <aside class="guide" id="guide-faucet"><span class="kicker">GET STARTED</span><h2>Get test coins</h2><p>Copy a receiving address and use the SHRINCSnet faucet to fund it with test coins.</p><button id="guide-receive" class="link-button" type="button">Open receiving address <span aria-hidden="true">→</span></button></aside>
-        <aside class="guide" id="guide-spend" hidden><span class="kicker">WALLET POLICY</span><h2>Two ways to spend</h2><p>Either signature can spend an output. A Schnorr signature is 64 bytes. Canopy’s stateless SHRINCS signature is 5,777 bytes.</p><button id="guide-send" class="link-button" type="button">Open payment form <span aria-hidden="true">→</span></button></aside>
+        <section class="activity" aria-labelledby="activity-title" id="activity">
+          <div class="activity-head"><div><h2 id="activity-title">Activity</h2><span id="activity-pending" hidden></span></div><a href="https://mempool.shrincsnet.com/" target="_blank" rel="noopener noreferrer">Network explorer ↗</a></div>
+          <p id="activity-empty" class="empty">Syncing transactions…</p>
+          <ul id="activity-list"></ul>
+        </section>
+        <aside class="guide" id="guide-faucet"><h2>Get test coins</h2><p>Copy a receiving address and use the SHRINCSnet faucet to fund it with test coins.</p><button id="guide-receive" class="link-button" type="button">Open receiving address <span aria-hidden="true">→</span></button></aside>
+        <aside id="coin-control" aria-labelledby="coin-control-title" hidden></aside>
       </div>
       <section id="canopy-showcase" class="canopy-showcase" aria-label="P2MR explorer" hidden>
         <section class="canopy-lab" aria-labelledby="canopy-tree-title">
@@ -79,15 +94,7 @@
             </section>
           </div>
         </section>
-        <section class="canopy-mempool" aria-labelledby="canopy-mempool-title">
-          <div class="canopy-mempool-header">
-            <div><h2 id="canopy-mempool-title">Mempool <span id="canopy-pending-count"></span></h2><p class="fine" id="canopy-mempool-note">No pending wallet transactions.</p></div>
-            <div id="canopy-pending-total"></div>
-          </div>
-          <ul id="canopy-mempool-list" aria-label="Pending wallet transactions"></ul>
-        </section>
       </section>
-      <section class="activity" aria-labelledby="activity-title"><div class="activity-head"><h2 id="activity-title">Activity</h2><a href="https://mempool.shrincsnet.com/" target="_blank" rel="noopener noreferrer">Network explorer ↗</a></div><p id="activity-empty" class="empty">Sync your wallet to see transactions here.</p><ul id="activity-list"></ul></section>
     </section>
   </main>
   <footer class="footer"><span><strong>Canopy</strong> · Experimental SHRINCSnet wallet</span><a href="https://github.com/Kukks/shrincsnet-wallet" target="_blank" rel="noopener noreferrer">Source on GitHub ↗</a></footer>
@@ -102,6 +109,14 @@
     </div>
     <div id="canopy-inspector-body"></div>
   </dialog>
+  <aside id="payment-toast" class="payment-toast" popover="manual" hidden>
+    <span class="payment-toast-icon" aria-hidden="true">↓</span>
+    <div role="status" aria-atomic="true" class="payment-toast-message">
+      <strong id="payment-toast-title"></strong>
+      <span id="payment-toast-amount"></span>
+    </div>
+    <button id="payment-toast-dismiss" type="button" aria-label="Dismiss payment notification">×</button>
+  </aside>
   <noscript><p class="notice">Enable JavaScript to run the wallet's WebAssembly engine.</p></noscript>
 </body>
 </html>

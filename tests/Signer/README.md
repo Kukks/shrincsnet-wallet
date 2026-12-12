@@ -8,7 +8,7 @@ From the wallet repository root with .NET 10 and the pinned NBitcoin dependency 
 dotnet run -c Release --project tests/Signer -- /tmp/shrincsnet-signer-vectors.json
 ```
 
-This checks deterministic addresses and restore, fees for one or more inputs in both signing modes, send max, and rejection of changed funding transactions, amounts, keys and duplicate outpoints.
+This checks the [Canopy v1 recovery vectors](recovery-v1.json), watch-only reconstruction, fees in both signing modes, send max, and rejection of changed funding transactions, amounts, keys and duplicate outpoints.
 
 Use Python 3.14 and the pinned [SHRINCSnet node](https://github.com/shrincsnet/bitcoin-dev/tree/52785a92f5cbfa7af4be66354b151d7717b0b38f) to independently rederive the addresses, verify signatures and proofs, and check that changing another input's amount or the recipient amount invalidates each signature.
 
