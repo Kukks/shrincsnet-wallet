@@ -130,7 +130,7 @@ try {
   for (const row of funding.slice(0, 2)) await w.getByText(row.txid + ':0', {exact: true}).waitFor();
   assert.equal(await w.getByText(funding[2].txid + ':0', {exact: true}).count(), 0);
   await w.getByRole('button', {name: 'Sign transaction'}).click();
-  await w.getByRole('button', {name: 'Inspect witness'}).click();
+  await w.getByRole('button', {name: 'Inspect witness', exact: true}).click();
   const inspector = page.getByRole('dialog', {name: 'Transaction witness'});
   await inspector.getByText('P2MR script path', {exact: true}).nth(1).waitFor();
   await inspector.getByText('P2MR script path', {exact: true}).nth(1).click();

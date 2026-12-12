@@ -236,7 +236,7 @@ try {
       await page.getByRole('button', {name: 'Sign transaction'}).click();
     }
     await page.getByRole('heading', {name: 'Transaction signed'}).waitFor();
-    await page.getByRole('button', {name: 'Inspect witness'}).click();
+    await page.locator('#wallet-dialog').getByRole('button', {name: 'Inspect witness', exact: true}).click();
     await page.locator('#canopy-inspector').getByText('P2MR script path', {exact: true}).first().waitFor();
     await page.getByRole('button', {name: 'Close witness inspector'}).click();
     assert.equal(broadcast, 0);
