@@ -9,6 +9,7 @@ internal static class WalletInspection
     private const string Schnorr = "Schnorr";
     private const string Shrincs = "SHRINCS";
     private const string Hybrid = "Schnorr + SHRINCS";
+    private const string HashstoneHybrid = "P-521 + SHRINCS";
 
     internal static WalletReply TransactionDetails(Transaction tx, JsonElement request)
     {
@@ -106,6 +107,7 @@ internal static class WalletInspection
             (Schnorr, 3) => ["Schnorr signature", "Tapscript", "Control block"],
             (Shrincs, 3) => ["SHRINCS signature", "Tapscript", "Control block"],
             (Hybrid, 4) => ["SHRINCS signature", "Schnorr signature", "Tapscript", "Control block"],
+            (HashstoneHybrid, 4) => ["SHRINCS signature", "P-521 signature", "Tapscript", "Control block"],
             _ => null
         };
         if (annex is not null && roles is not null)
@@ -128,6 +130,9 @@ internal static class WalletInspection
             [32, .., (byte)OpcodeType.OP_CHECKSHRINCS] when leaf.Script.Length == 84 &&
                 ops is [_, { Code: OpcodeType.OP_CHECKSIGVERIFY }, { Code: (OpcodeType)ShrincsPublicKey.Size }, _] =>
                 (Hybrid, ["Schnorr public key", null, "SHRINCS public key", null]),
+            [P521PublicKey.Size, .., (byte)OpcodeType.OP_CHECKSHRINCS] when leaf.Script.Length == 118 &&
+                ops is [_, { Code: OpcodeType.OP_CHECKSIGVERIFY }, { Code: (OpcodeType)ShrincsPublicKey.Size }, _] =>
+                (HashstoneHybrid, ["P-521 public key", null, "SHRINCS public key", null]),
             _ => (null, [])
         } : (null, []);
 

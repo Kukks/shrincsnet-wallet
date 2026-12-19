@@ -2,7 +2,7 @@
 
 Back up the 12 English BIP39 recovery words and the profile name **Canopy v3**. Choose **Canopy v3 · Schnorr + SHRINCS** when restoring. Canopy uses an empty BIP39 passphrase. A password set in Canopy protects the local browser vault and plays no role in key derivation.
 
-The same words can open three separate wallets. Choose [Canopy v1](recovery-v1.md) for original wallets and [Canopy v2](recovery-v2.md) for the per-address wallet with an independent SHRINCS spend path. In Settings, **Open hybrid wallet**, **Open per-address wallet**, and **Open original wallet** open the corresponding profile. Existing outputs stay at their original addresses.
+Canopy v4 is the default for new wallets and adds a Hashstone P-521 hybrid path. The same words can open four separate wallets. Choose [Canopy v1](recovery-v1.md) for original wallets, [Canopy v2](recovery-v2.md) for the per-address wallet with an independent SHRINCS spend path, or [Canopy v4](recovery-v4.md) for Hashstone P-521 + SHRINCS. In Settings, **Open Hashstone wallet**, **Open hybrid wallet**, **Open per-address wallet**, and **Open original wallet** open the corresponding profile. Existing outputs stay at their original addresses.
 
 ## Address keys
 

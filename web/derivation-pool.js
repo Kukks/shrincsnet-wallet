@@ -4,7 +4,7 @@ const STARTUP_TIMEOUT = 6_000;
 const DERIVATION_TIMEOUT = 8_000;
 
 export function createDerivationPool({ words, id, profile, invoke, signal, getAsset = getDerivationAsset }) {
-  if (profile !== "v2" && profile !== "v3") throw new Error("Unsupported derivation profile.");
+  if (profile !== "v2" && profile !== "v3" && profile !== "v4") throw new Error("Unsupported derivation profile.");
   let capacity = derivationWorkerCount();
   let closed = false;
   let primaryBusy = false;

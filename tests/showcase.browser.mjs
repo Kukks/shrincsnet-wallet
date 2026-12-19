@@ -323,8 +323,72 @@ try {
   await inspector.getByText('Output 0', { exact: true }).click();
   await inspector.getByRole('button', { name: 'View address TapTree', exact: true }).click();
   await tree.getByText(first.tree.root, { exact: true }).waitFor();
+
+  const hashstoneTree = await page.evaluate(async words => {
+    const { invoke } = await import('./engine.js');
+    const { renderShowcase } = await import('./showcase.js');
+    const { renderDashboard } = await import('./dashboard.js');
+    const { renderCoinControl } = await import('./coins.js');
+    await invoke({ op: 'restore', words, profile: 'v4' });
+    const tree = await invoke({ op: 'tree', branch: 0, index: 0 });
+    const snapshot = {
+      ...window.fixtureSnapshot,
+      address: tree.address,
+      watched: [{ branch: 0, index: 0, address: tree.address, phase: 'receive', current: true, confirmed: 0, pending: 0 }],
+    };
+    renderDashboard(snapshot);
+    renderCoinControl(snapshot);
+    renderShowcase(snapshot);
+    window.fixtureSnapshot = snapshot;
+    return tree;
+  }, smokeWords);
+  await tree.getByText(hashstoneTree.root, { exact: true }).waitFor();
+  const hashstoneTabs = tree.getByRole('tablist', { name: 'Spend paths' }).getByRole('tab');
+  assert.deepEqual(await hashstoneTabs.evaluateAll(tabs => tabs.map(tab => tab.getAttribute('aria-label'))),
+    ['Schnorr', 'P-521 + SHRINCS']);
+  await hashstoneTabs.nth(1).click();
+  await tree.getByText('Hashstone · P-521 + SHRINCS', { exact: true }).waitFor();
+  const hashstonePanel = tree.getByRole('tabpanel');
+  await hashstonePanel.getByText('Script and control proof', { exact: true }).click();
+  await hashstonePanel.getByText('P-521 public key · 66 B', { exact: true }).waitFor();
+  await hashstonePanel.getByText('SHRINCS public key · 48 B', { exact: true }).waitFor();
+  for (const opcode of ['OP_PUSHBYTES_66', 'OP_CHECKSIGVERIFY', 'OP_PUSHBYTES_48', 'OP_CHECKSHRINCS']) {
+    await hashstonePanel.getByText(opcode, { exact: true }).waitFor();
+  }
+  assert.equal(await hashstonePanel.getByText('OP_DROP', { exact: true }).count(), 0);
+  await tree.getByText('Key derivation · Canopy v4', { exact: true }).click();
+  await tree.getByText("m/1212433201'/1'/4'/1852'/0/0", { exact: true }).waitFor();
+  if (shots) await page.screenshot({ path: join(shots, 'canopy-hashstone-tree-desktop.png') });
+
+  const hashstoneValue = Buffer.alloc(8);
+  hashstoneValue.writeBigUInt64LE(180000n);
+  const hashstoneParentRaw = '0200000001' + 'cd'.repeat(32) + '0000000000ffffffff01' +
+    hashstoneValue.toString('hex') + '22' + hashstoneTree.scriptPubKey + '00000000';
+  const hashstoneTxid = hash(hash(Buffer.from(hashstoneParentRaw, 'hex'))).reverse().toString('hex');
+  const hashstoneCoin = { txid: hashstoneTxid, vout: 0, value: 180000, branch: 0, index: 0, raw: hashstoneParentRaw };
+  await page.evaluate(async ({ coin, address }) => {
+    const { invoke } = await import('./engine.js');
+    const { openSignedWitness } = await import('./showcase.js');
+    const result = await invoke({ op: 'sign', address, amount: 50000, rate: 2, mode: 'hybrid',
+      changeIndex: 1, coins: [coin] });
+    await openSignedWitness(result);
+  }, { coin: hashstoneCoin, address: hashstoneTree.address });
+  await inspector.getByText('P2MR · P-521 + SHRINCS', { exact: true }).first().waitFor();
+  const hashstoneStack = inspector.locator('.canopy-stack-item > summary');
+  assert.deepEqual(await hashstoneStack.locator('strong').allTextContents(),
+    ['SHRINCS signature', 'P-521 signature', 'Tapscript', 'Control block']);
+  for (const [index, size] of ['5,777 B', '132 B', '118 B', '33 B'].entries()) {
+    await hashstoneStack.nth(index).getByText(size, { exact: true }).waitFor();
+  }
+  assert.equal(await inspector.locator('.canopy-stack-item > summary .canopy-witness-p521').count(), 1);
+  if (shots) await page.screenshot({ path: join(shots, 'canopy-hashstone-witness-desktop.png') });
+  await inspector.locator('summary').getByText('Tapscript', { exact: true }).click();
+  await inspector.getByText('OP_CHECKSIGVERIFY', { exact: true }).waitFor();
+  await inspector.getByText('OP_CHECKSHRINCS', { exact: true }).waitFor();
+  await page.getByRole('button', { name: 'Close witness inspector' }).click();
+
   assert.deepEqual(failures, []);
-  console.log('Showcase verified with Chromium WASM, 40 watched addresses, both TapTree proofs at five narrow widths, and a signed P2MR witness.');
+  console.log('Showcase verified with Chromium WASM, 40 watched addresses, v1 and Hashstone v4 TapTrees, narrow widths, and signed P2MR witnesses.');
 } finally {
   await browser.close();
   await new Promise(done => server.close(done));

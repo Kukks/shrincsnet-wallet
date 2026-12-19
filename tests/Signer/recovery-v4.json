@@ -1,0 +1,61 @@
+{
+  "profile": "Canopy v4",
+  "mnemonic": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+  "outputs": [
+    {
+      "branch": 0,
+      "index": 0,
+      "schnorrPath": "m/1212433201'/1'/0'/1852'/0/0",
+      "shrincsPath": "m/360'/1'/1852'/0'/0'",
+      "address": "tb1za93fyktns7q5e663uvs9kz8asn3wxvm9ffxrvw6flmcl9zrqrtusw2cdkp",
+      "root": "e96292597387814ceb51e3205b08fd84e2e333654a4c363b49fef1f288601af9",
+      "schnorrScript": "2032f512193428af65466abfc78bfa3aa8a48828f4b085fa13f130867a42714c5eac",
+      "shrincsScript": "420056ecb34f0c091896734a424ca2d2ebe953fbecc8a681e78330f13aae8e6762f30f293ebfac30fc620033e7d9df98a696bb28303875a62b928c016e33e63bbec2faad30445ea313914d48f60780ffa7ec749b4faafb427dbe7289a919954d629a5437d907ed3e40c47d4b35128efd9e514037ced2",
+      "p521Path": "m/1212433201'/1'/4'/1852'/0/0"
+    },
+    {
+      "branch": 0,
+      "index": 10,
+      "schnorrPath": "m/1212433201'/1'/0'/1852'/0/10",
+      "shrincsPath": "m/360'/1'/1852'/0'/10'",
+      "address": "tb1zztte8d4ps2qz3r0c2p3yn47pa2p4lh4re9jyy873anwwwpzlwazqn0vqgl",
+      "root": "12d793b6a18280288df8506249d7c1ea835fdea3c964421fd1ecdce7045f7744",
+      "schnorrScript": "2050e23aa493ffa9588fcd34d0a5d0f85a1199b284befb9cd8c6b78a07f74d0739ac",
+      "shrincsScript": "4201b7bb1f113d5934326bfa3ae5771bd0b9ebcd43dd5b6df625fc897e91ff02e06c79d3abe04f4f19f58bdf6f3dfd036f228cb44328ca5ca313c4bb899b4712b9b406ad30bfc735c698b185bf1a878f8b6e864d05bdde46cd49a09c27a36f69e914457c5fb9423fbc403c3c63c3438207e4c73889d2",
+      "p521Path": "m/1212433201'/1'/4'/1852'/0/10"
+    },
+    {
+      "branch": 0,
+      "index": 11,
+      "schnorrPath": "m/1212433201'/1'/0'/1852'/0/11",
+      "shrincsPath": "m/360'/1'/1852'/0'/11'",
+      "address": "tb1z52ltt8zq6y5xsvvnn0ll6mnqedejsh0fvjw038yytlp4cvd0zc6qxy25ut",
+      "root": "a2beb59c40d1286831939bfffd6e60cb73285de9649cf89c845fc35c31af1634",
+      "schnorrScript": "20c3e393c46b301a8fb75a95ddb7e4b15514d5ccaf39cfb24593dafda12fd311b4ac",
+      "shrincsScript": "42818ab3c3c9b66ce85cc31f537771ce7f1b57f2fc0300be994f3da866043e6e4818cda90c44a87151b771957e4a07cd26453870d06e8ea141146db9e0df3ab9452397ad30f97f1348bfccbdc979bcbe8378634932c89e43e82e970d7e2295132d700ee5f559d2f3f9ee3db54cc10672208355cf96d2",
+      "p521Path": "m/1212433201'/1'/4'/1852'/0/11"
+    },
+    {
+      "branch": 1,
+      "index": 0,
+      "schnorrPath": "m/1212433201'/1'/0'/1852'/1/0",
+      "shrincsPath": "m/360'/1'/1852'/1'/0'",
+      "address": "tb1z2v6qm4k9u28xadw0uuf6gjatxev2jydv2e8c5lqalcpus4sssqwsvpycfd",
+      "root": "53340dd6c5e28e6eb5cfe713a44bab3658a911ac564f8a7c1dfe03c85610801d",
+      "schnorrScript": "202c2338d675ec72a56d6813ee5987ad3a297f7b40f05b08b3b8e70969b8f670ceac",
+      "shrincsScript": "42014bde034af8e2f8f19f1b82d0db5d6e24ae73cda5706802ad9e785e994bb51b14a2931408af4ee6e789b1e51c49ac8fa8b321065ce290285e941eebaac52fdc8b05ad308dd69eda219044ce0aafad9c3485f4fd0413d224beb927dff2a3725b4bcd6f2f0612b42fa90b016a5c8abd45637d099ad2",
+      "p521Path": "m/1212433201'/1'/4'/1852'/1/0"
+    },
+    {
+      "branch": 1,
+      "index": 1,
+      "schnorrPath": "m/1212433201'/1'/0'/1852'/1/1",
+      "shrincsPath": "m/360'/1'/1852'/1'/1'",
+      "address": "tb1zehluu6xcvcwx4tpw2w8d630q8wynkugkl74ejl4upustxzqvvtjst577xq",
+      "root": "cdffce68d8661c6aac2e538edd45e03b893b7116ffab997ebc0f20b3080c62e5",
+      "schnorrScript": "20af0bbf7953fec380333ec8c5e9d41bed16ee0246d0a99b1734490d50a6ec31b6ac",
+      "shrincsScript": "420049e909d2141380d072ba7b065add769ff5f57483b7fed6223be81a5dbb926ea5bd23a333007cce9dac6af36e4003fcb037cba256ca68c374ee4c0e67d0936eb2ddad3042f63062b3e97d3c07b40f61ca33401d4b1ee86b7b50287b39aad0051aa531455a986d12d704a01cb394de9a0fbc45fed2",
+      "p521Path": "m/1212433201'/1'/4'/1852'/1/1"
+    }
+  ]
+}

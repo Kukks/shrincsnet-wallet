@@ -1,6 +1,11 @@
 const prefix = "shrincsnet-wallet/address-cache/";
 const encoder = new TextEncoder();
-const salts = Object.freeze({ v2: encoder.encode("Canopy v2 address cache"), v3: encoder.encode("Canopy v3 address cache") });
+const salts = Object.freeze({
+  v2: encoder.encode("Canopy v2 address cache"),
+  v3: encoder.encode("Canopy v3 address cache"),
+  v4: encoder.encode("Canopy v4 address cache")
+});
+const entrySizes = Object.freeze({ v2: 48, v3: 48, v4: 48 + 66 });
 const ivSize = 12;
 const gcmTagSize = 16;
 const maxAddresses = 500;
@@ -41,7 +46,7 @@ export function createAddressCache(words, walletId, recordId, profile) {
         !Number.isSafeInteger(count) || count < 1 || start + count > maxAddresses) return;
     const name = namespace + branch + "/" + start;
     const additionalData = encoder.encode(name + "/" + count + "/" + walletId);
-    return { name, additionalData, size: count * 48 + 32 };
+    return { name, additionalData, size: count * entrySizes[profile] + 32 };
   };
   return {
     async read(branch, start, count) {

@@ -1,5 +1,5 @@
 const prefix = "shrincsnet-wallet/snapshot-cache/v1/";
-const profiles = ["v1", "v2", "v3"];
+const profiles = ["v1", "v2", "v3", "v4"];
 const phases = ["used", "issued", "receive", "change", "lookahead"];
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true });

@@ -11,7 +11,8 @@ export const { explorerTx, faucetUrl } = net;
 export const walletProfiles = Object.freeze({
   v1: "Canopy v1 · Original wallet",
   v2: "Canopy v2 · Per-address SHRINCS",
-  v3: "Canopy v3 · Schnorr + SHRINCS"
+  v3: "Canopy v3 · Schnorr + SHRINCS",
+  v4: "Canopy v4 · Hashstone P-521 + SHRINCS"
 });
 
 const GAP = 20;
@@ -246,7 +247,7 @@ export async function init(onPreview) {
   return { saved: savedVault?.mode ?? null };
 }
 
-export async function create(profile = "v3") {
+export async function create(profile = "v4") {
   return open("create", undefined, true, undefined, profileName(profile));
 }
 
@@ -1002,7 +1003,7 @@ export async function quote({ address, amount, rate, mode, includeUnconfirmed = 
   const wallet = unlocked();
   if (wallet.syncing || !wallet.coins) throw new Error("Wait for the wallet to finish syncing.");
   if (wallet.busy) throw new Error("Wait for the current payment action to finish.");
-  if (mode !== "schnorr" && mode !== (wallet.profile === "v3" ? "hybrid" : "shrincs")) {
+  if (mode !== "schnorr" && mode !== (wallet.profile === "v3" || wallet.profile === "v4" ? "hybrid" : "shrincs")) {
     throw new Error("Choose a spending mode supported by this wallet profile.");
   }
   if (!Number.isSafeInteger(amount) || amount < 0 || !Number.isSafeInteger(rate) || rate < 1 || rate > 1000 ||

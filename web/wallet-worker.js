@@ -41,10 +41,10 @@ async function start({ shareAsset, asset }) {
 self.addEventListener("message", async ({ data: { id, request, shareAsset, asset, walletId, profile } }) => {
     if (deriveOnly) {
         if (request?.op === "restore" && !restoring && request.profile === profile &&
-            (profile === "v2" || profile === "v3") && typeof walletId === "string" && /^[a-f0-9]{32}$/.test(walletId)) {
+            (profile === "v2" || profile === "v3" || profile === "v4") && typeof walletId === "string" && /^[a-f0-9]{32}$/.test(walletId)) {
             restoring = true;
         } else if (request?.op !== "addresses" || !restored || restored.id !== walletId || restored.profile !== profile) {
-            self.postMessage({ id, result: { ok: false, error: "The derivation engine only restores Canopy v2 or v3 and derives addresses for that wallet." } });
+            self.postMessage({ id, result: { ok: false, error: "The derivation engine only restores Canopy v2, v3, or v4 and derives addresses for that wallet." } });
             return;
         }
     }

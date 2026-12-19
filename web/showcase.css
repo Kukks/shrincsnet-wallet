@@ -176,6 +176,12 @@
   --leaf-edge: #a68e58;
   --leaf-fill: #3a4332;
 }
+.canopy-branch-hashstone,
+.canopy-leaf-hashstone {
+  --leaf-accent: #ffb56b;
+  --leaf-edge: #b87743;
+  --leaf-fill: #3e3a2c;
+}
 .canopy-branch {
   display: flex;
   flex-direction: column;
@@ -254,6 +260,8 @@
 }
 .canopy-branch-pq .canopy-op,
 .canopy-leaf-pq .canopy-op { background: #635434; }
+.canopy-branch-hashstone .canopy-op,
+.canopy-leaf-hashstone .canopy-op { background: #6b4a2d; }
 .canopy-op.canopy-push { background: #263d34; color: #d3eee0; }
 .canopy-op code { font-size: 12px; overflow-wrap: anywhere; }
 .canopy-op span { opacity: .84; font-size: 10px; }
@@ -395,6 +403,7 @@
   --lab-mono: "Cascadia Mono", Consolas, monospace;
   --bar-pq: #997126;
   --bar-schnorr: #287356;
+  --bar-p521: #b65f2d;
   --bar-script: #4b5aaf;
   --bar-proof: #33778e;
   --bar-aux: #68796d;
@@ -480,6 +489,7 @@
 .canopy-stack-item summary > span:last-child { color: var(--muted); }
 .canopy-witness-pq { background: var(--bar-pq); fill: var(--bar-pq); }
 .canopy-witness-schnorr { background: var(--bar-schnorr); fill: var(--bar-schnorr); }
+.canopy-witness-p521 { background: var(--bar-p521); fill: var(--bar-p521); }
 .canopy-witness-script { background: var(--bar-script); fill: var(--bar-script); }
 .canopy-witness-proof { background: var(--bar-proof); fill: var(--bar-proof); }
 .canopy-witness-aux { background: var(--bar-aux); fill: var(--bar-aux); }

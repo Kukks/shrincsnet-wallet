@@ -47,6 +47,7 @@ const expectedId = "3fee447ea6b659223962deecfa78389e";
 const expectedAddress = "tb1zfq503eduzpnuzw3d4sqj8wagfaxq22hju9gxlssp6za4ej7z7q7qupy0yc";
 const v2 = JSON.parse(await readFile(new URL("../tests/Signer/recovery-v2.json", import.meta.url), "utf8"));
 const v3 = JSON.parse(await readFile(new URL("../tests/Signer/recovery-v3.json", import.meta.url), "utf8"));
+const v4 = JSON.parse(await readFile(new URL("../tests/Signer/recovery-v4.json", import.meta.url), "utf8"));
 
 function witnessProgram(address) {
     const alphabet = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
@@ -223,8 +224,51 @@ try {
     }
     assert.ok(schnorrSigned.fee < hybridSigned.fee);
     assert.equal((await invoke({ op: "restore", words, profile: "v3" })).id, hybrid.id);
+
+    const hashstone = await invoke({ op: "restore", words, profile: "v4" });
+    assert.equal(hashstone.profile, "v4");
+    assert.ok(![expectedId, modern.id, hybrid.id].includes(hashstone.id));
+    for (const { branch, index, address, root, schnorrPath, p521Path, shrincsPath, schnorrScript, shrincsScript } of v4.outputs) {
+        const output = await invoke({ op: "tree", branch, index });
+        assert.deepEqual([output.address, output.root], [address, root]);
+        assert.deepEqual(output.derivation, { profile: "Canopy v4", schnorrPath, shrincsPath, p521Path });
+        assert.deepEqual(output.leaves.map(leaf => leaf.script), [schnorrScript, shrincsScript]);
+        assert.equal(output.leaves[1].name, "P-521 + SHRINCS");
+        assert.deepEqual(output.leaves[1].opcodes.map(op => op.name),
+            ["OP_PUSHBYTES_66", "OP_CHECKSIGVERIFY", "OP_PUSHBYTES_48", "OP_CHECKSHRINCS"]);
+    }
+    const hashstoneSamples = [v4.outputs[0], v4.outputs.find(output => output.branch === 1 && output.index === 0)];
+    const hashstonePayment = { address: expectedAddress, amount: 150_000, rate: 2, mode: "hybrid",
+        changeIndex: 1, coins: fundingTransaction(hashstoneSamples) };
+    await assert.rejects(invoke({ op: "quote", ...hashstonePayment, mode: "shrincs" }),
+        /select schnorr or p-521 \+ shrincs/i);
+    const hashstoneQuote = await invoke({ op: "quote", ...hashstonePayment });
+    const hashstoneUnsigned = await invoke({ op: "exportPsbt", ...hashstonePayment });
+    assert.match(hashstoneUnsigned.psbt, /^cHNidP/);
+    await assert.rejects(invoke({ op: "importPsbt", ...hashstonePayment, psbt: hashstoneUnsigned.psbt }), /needs/i);
+    const hashstoneSigned = await invoke({ op: "sign", ...hashstonePayment });
+    assert.equal(hashstoneSigned.inputs, hashstoneSamples.length);
+    assert.equal(hashstoneSigned.vsize, hashstoneQuote.vsize);
+    assert.equal(hashstoneSigned.fee, hashstoneQuote.fee);
+    const hashstoneTx = await invoke({ op: "inspect", hex: hashstoneSigned.hex, prevoutScripts: hashstoneSigned.prevoutScripts });
+    for (const input of hashstoneTx.inputDetails) {
+        assert.equal(input.path, "p2mr-script");
+        assert.deepEqual(input.witness.map(item => item.length / 2), [5777, 132, 118, 33]);
+        assert.equal(input.witness[2], hashstoneSamples[input.vout].shrincsScript);
+        assert.deepEqual(input.witnessRoles, ["SHRINCS signature", "P-521 signature", "Tapscript", "Control block"]);
+        assert.equal(input.leaf.name, "P-521 + SHRINCS");
+    }
+    assert.equal((await invoke({ op: "importPsbt", ...hashstonePayment, psbt: hashstoneSigned.psbt })).hex, hashstoneSigned.hex);
+    const hashstoneSchnorr = await invoke({ op: "sign", ...hashstonePayment, mode: "schnorr" });
+    const hashstoneSchnorrTx = await invoke({ op: "inspect", hex: hashstoneSchnorr.hex, prevoutScripts: hashstoneSchnorr.prevoutScripts });
+    for (const input of hashstoneSchnorrTx.inputDetails) {
+        assert.deepEqual(input.witness.map(item => item.length / 2), [64, 34, 33]);
+        assert.equal(input.witness[1], hashstoneSamples[input.vout].schnorrScript);
+    }
+    assert.ok(hashstoneSchnorr.fee < hashstoneSigned.fee);
+    assert.equal((await invoke({ op: "restore", words, profile: "v4" })).id, hashstone.id);
     assert.equal((await invoke({ op: "restore", words })).id, expectedId);
-    console.log("Chromium WASM primitives, v1/v2/v3 recovery, and multi-input SHRINCS and hybrid signing passed.");
+    console.log("Chromium WASM primitives, v1/v2/v3/v4 recovery, and multi-input SHRINCS and hybrid signing passed.");
 } finally {
     clearTimeout(deadline);
     await browser?.close();

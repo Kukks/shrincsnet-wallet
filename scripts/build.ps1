@@ -5,7 +5,7 @@ $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $nbitcoinUrl = 'https://github.com/Kukks/NBitcoin.git'
-$nbitcoinCommit = 'c858c375a6c806da63beac4cdeedbece12caa627'
+$nbitcoinCommit = '9421e39c21841847e0812f15bfb0fac8bff89398'
 $dependency = Join-Path $repoRoot '.deps/NBitcoin'
 
 if (-not (Test-Path -LiteralPath (Join-Path $dependency '.git'))) {

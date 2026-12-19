@@ -86,6 +86,26 @@ test("v3 and v2 caches cannot reuse one another's ciphertext even with the same 
   assert.equal(entries.size, 0);
 });
 
+test("v4 caches store SHRINCS and P-521 keys separately from v3", async () => {
+  const v3 = createCache(words, walletId, recordId, "v3");
+  const v4 = createCache(words, walletId, recordId, "v4");
+  await v3.write(0, 0, 4, batch);
+  assert.equal(await v4.read(0, 0, 4), undefined);
+  const [v3Name, v3Entry] = [...entries.entries()][0];
+  const v4Name = v3Name.replace("/v3/", "/v4/");
+  entries.set(v4Name, v3Entry);
+  assert.equal(await v4.read(0, 0, 4), undefined);
+  await v4.write(0, 0, 4, batch);
+  assert.equal(entries.get(v4Name), v3Entry);
+  const v4Batch = Buffer.alloc(4 * (48 + 66) + 32, 0x22).toString("base64");
+  await v4.write(0, 0, 4, v4Batch);
+  assert.notEqual(entries.get(v4Name), v3Entry);
+  assert.equal(await v4.read(0, 0, 4), v4Batch);
+  assert.equal(await v3.read(0, 0, 4), batch);
+  clearAddressCache(recordId);
+  assert.equal(entries.size, 0);
+});
+
 test("closing the cache invalidates pending writes and unavailable storage is optional", async () => {
   const cache = createAddressCache(words, walletId, recordId);
   assert.equal(await cache.write(0, 500, 4, batch), undefined);

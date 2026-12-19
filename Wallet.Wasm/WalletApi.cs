@@ -13,7 +13,13 @@ internal static class WalletApi
     private const long MaxMoney = 2_100_000_000_000_000;
     private const int StandardMaxVsize = 100_000;
     private const int MaxPsbtLength = 1_000_000;
-    internal const ScriptVerify ValidationFlags = ScriptVerify.ShrincsnetHashcover;
+    internal const ScriptVerify LegacyValidationFlags = ScriptVerify.ShrincsnetHashcover;
+    internal const ScriptVerify HashstoneValidationFlags = ScriptVerify.Hashstone;
+
+    internal static ScriptVerify ValidationFlagsFor(string profile) =>
+        profile == SignetKeys.HashstoneProfile ? HashstoneValidationFlags : LegacyValidationFlags;
+
+    private static ScriptVerify ValidationFlagsFor(SignetKeys keys) => ValidationFlagsFor(keys.Profile);
 
     private enum PaymentAction { Quote, Sign, ExportPsbt, ImportPsbt }
     private static SignetKeys? active;
@@ -151,11 +157,13 @@ internal static class WalletApi
         WalletSpendMode mode = ReadString(request, "mode", 7) switch
         {
             "schnorr" => WalletSpendMode.Schnorr,
-            "shrincs" when !keys.IsHybrid => WalletSpendMode.Shrincs,
-            "hybrid" when keys.IsHybrid => WalletSpendMode.Hybrid,
-            _ => throw new WalletInputException(keys.IsHybrid
-                ? "Select Schnorr or Schnorr + SHRINCS signing."
-                : "Select Schnorr or SHRINCS signing.")
+            "shrincs" when !keys.IsHybrid && !keys.IsHashstone => WalletSpendMode.Shrincs,
+            "hybrid" when keys.IsHybrid || keys.IsHashstone => WalletSpendMode.Hybrid,
+            _ => throw new WalletInputException(keys.IsHashstone
+                ? "Select Schnorr or P-521 + SHRINCS signing."
+                : keys.IsHybrid
+                    ? "Select Schnorr or Schnorr + SHRINCS signing."
+                    : "Select Schnorr or SHRINCS signing.")
         };
 
         uint changeIndex = (uint)ReadInteger(request, "changeIndex", 0, SignetKeys.MaxIndex);
@@ -190,8 +198,9 @@ internal static class WalletApi
                 if (action == PaymentAction.Sign)
                     Sign(keys, proposal, plan.Selected, paths, mode);
                 else
-                    ImportSignatures(ReadString(request, "psbt", MaxPsbtLength), proposal, outputs, paths, prevouts, mode);
-                var transaction = proposal.ExtractHashcoverTransaction(ValidationFlags);
+                    ImportSignatures(keys, ReadString(request, "psbt", MaxPsbtLength), proposal, outputs, paths, prevouts, mode);
+                ScriptVerify flags = ValidationFlagsFor(keys);
+                var transaction = proposal.ExtractHashcoverTransaction(flags);
                 int finalSize = transaction.GetVirtualSize();
                 if (finalSize != plan.Vsize || WalletInspection.TransactionWeight(transaction) != weight || finalSize > StandardMaxVsize ||
                     transaction.Check() != TransactionCheckResult.Success ||
@@ -200,8 +209,10 @@ internal static class WalletApi
                     throw new CryptographicException("Final transaction failed wallet checks.");
                 for (int i = 0; i < prevouts.Length; i++)
                 {
-                    if (!HashcoverWitnessPolicy.IsStandard(prevouts[i].ScriptPubKey, transaction.Inputs[i].WitScript, ValidationFlags))
-                        throw new CryptographicException("A witness exceeds SHRINCSnet relay policy.");
+                    if (!HashcoverWitnessPolicy.IsStandard(prevouts[i].ScriptPubKey, transaction.Inputs[i].WitScript, flags))
+                        throw new CryptographicException(keys.IsHashstone
+                            ? "A witness exceeds Hashstone relay policy."
+                            : "A witness exceeds SHRINCSnet relay policy.");
                 }
                 prevoutScripts = prevouts.Select(prevout => prevout.ScriptPubKey.ToHex()).ToArray();
                 hex = transaction.ToHex();
@@ -215,10 +226,12 @@ internal static class WalletApi
                 new SelectedCoin(coin.Outpoint.Hash.ToString(), coin.Outpoint.N)).ToArray(), Hex: hex, Txid: txid, Psbt: psbt, PrevoutScripts: prevoutScripts);
     }
 
-    private static int[] SignatureSizes(WalletSpendMode mode) => mode switch
+    private static int[] SignatureSizes(SignetKeys keys, WalletSpendMode mode) => mode switch
     {
         WalletSpendMode.Schnorr => [64],
         WalletSpendMode.Shrincs => [ShrincsPublicKey.StatelessSignatureSize],
+        WalletSpendMode.Hybrid when keys.IsHashstone =>
+            [ShrincsPublicKey.StatelessSignatureSize, P521PublicKey.SignatureSize],
         WalletSpendMode.Hybrid => [ShrincsPublicKey.StatelessSignatureSize, 64],
         _ => throw new ArgumentOutOfRangeException(nameof(mode))
     };
@@ -234,7 +247,7 @@ internal static class WalletApi
             throw new WalletInputException("Increase the amount above the destination's dust threshold.");
 
         var selected = new List<SpendCoin>();
-        var placeholder = SignatureSizes(mode).Select(size => new byte[size]).ToArray();
+        var placeholder = SignatureSizes(keys, mode).Select(size => new byte[size]).ToArray();
         int witnessSize = changeOutput.GetSpendPath(mode).CreateWitness(placeholder).ToBytes().Length;
         long inputFee = rate * (41 + witnessSize / 4);
         long total = 0;
@@ -341,11 +354,19 @@ internal static class WalletApi
                     signatures = [shrincsSignature];
                     if (mode == WalletSpendMode.Hybrid)
                     {
-                        using var schnorr = keys.HybridSchnorr(coin.Branch, coin.Index);
-                        signatures = [shrincsSignature, input.SignHashcover(path, schnorr).ToBytes()];
+                        if (keys.IsHashstone)
+                        {
+                            using var p521 = keys.P521(coin.Branch, coin.Index);
+                            signatures = [shrincsSignature, input.SignHashcover(path, p521).ToBytes()];
+                        }
+                        else
+                        {
+                            using var schnorr = keys.HybridSchnorr(coin.Branch, coin.Index);
+                            signatures = [shrincsSignature, input.SignHashcover(path, schnorr).ToBytes()];
+                        }
                     }
                 }
-                input.FinalizeHashcover(path, signatures, ValidationFlags);
+                input.FinalizeHashcover(path, signatures, ValidationFlagsFor(keys));
             }
         }
         finally
@@ -355,14 +376,14 @@ internal static class WalletApi
         }
     }
 
-    private static void ImportSignatures(string base64, PSBT approved, WalletOutput[] outputs,
+    private static void ImportSignatures(SignetKeys keys, string base64, PSBT approved, WalletOutput[] outputs,
         HashcoverSpendPath[] paths, TxOut[] prevouts, WalletSpendMode mode)
     {
         var imported = PSBT.Load(Convert.FromBase64String(base64), Bitcoin.Instance.Shrincsnet);
         if (!imported.GetGlobalTransaction().ToBytes().AsSpan().SequenceEqual(approved.GetGlobalTransaction().ToBytes()))
             throw new WalletInputException("The PSBT transaction differs from the reviewed payment.");
 
-        int[] signatureSizes = SignatureSizes(mode);
+        int[] signatureSizes = SignatureSizes(keys, mode);
         for (int i = 0; i < paths.Length; i++)
         {
             var input = imported.Inputs[i];
@@ -384,7 +405,7 @@ internal static class WalletApi
             }
             else
             {
-                if (output.HybridSchnorrKey is not null && input.GetHashcoverPaths().Any(other =>
+                if ((output.HybridSchnorrKey is not null || output.P521Key is not null) && input.GetHashcoverPaths().Any(other =>
                     other.Leaf.Script != path.Leaf.Script || !other.ControlBlockBytes.AsSpan().SequenceEqual(path.ControlBlockBytes) ||
                     other.Annex is not null))
                     throw new WalletInputException("The PSBT contains a different P2MR spending path.");
@@ -392,6 +413,8 @@ internal static class WalletApi
                 {
                     WalletSpendMode.Schnorr => [input.GetHashcoverSignature(path, output.SchnorrKey)?.ToBytes()],
                     WalletSpendMode.Shrincs => [input.GetHashcoverSignature(path, output.ShrincsKey)?.ToBytes()],
+                    _ when keys.IsHashstone => [input.GetHashcoverSignature(path, output.ShrincsKey)?.ToBytes(),
+                        input.GetHashcoverSignature(path, output.P521Key!)?.ToBytes()],
                     _ => [input.GetHashcoverSignature(path, output.ShrincsKey)?.ToBytes(),
                         input.GetHashcoverSignature(path, output.HybridSchnorrKey!)?.ToBytes()]
                 };
@@ -410,7 +433,7 @@ internal static class WalletApi
             }
             if (input.FinalScriptWitness is { } finalWitness && finalWitness != path.CreateWitness(stack))
                 throw new WalletInputException("The PSBT does not use the reviewed P2MR spending path.");
-            approved.Inputs[i].FinalizeHashcover(path, stack, ValidationFlags);
+            approved.Inputs[i].FinalizeHashcover(path, stack, ValidationFlagsFor(keys));
         }
 
         static bool Matches(TxOut a, TxOut b) => a.Value == b.Value && a.ScriptPubKey == b.ScriptPubKey;

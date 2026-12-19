@@ -12,7 +12,12 @@ const dialog = byId('wallet-dialog');
 const content = byId('dialog-content');
 const close = dialog.querySelector('.close');
 const sats = value => new Intl.NumberFormat().format(value);
-const profileActions = { v3: 'Open hybrid wallet', v2: 'Open per-address wallet', v1: 'Open original wallet' };
+const profileActions = {
+  v4: 'Open Hashstone wallet',
+  v3: 'Open hybrid wallet',
+  v2: 'Open per-address wallet',
+  v1: 'Open original wallet'
+};
 let saved = null;
 let unlocked = false;
 let profile;
@@ -122,8 +127,10 @@ function showDashboard(active) {
   byId('welcome').hidden = true;
   byId('dashboard').hidden = false;
   byId('wallet-profile').textContent = wallet.walletProfiles[profile];
-  byId('canopy-tree-description').textContent = profile === 'v3'
-    ? 'Spend with Schnorr alone or with both Schnorr and SHRINCS.' : 'Hashcover · Either leaf can spend this output.';
+  byId('canopy-tree-description').textContent = profile === 'v4'
+    ? 'Hashstone · Spend with Schnorr alone or with P-521 + SHRINCS.'
+    : profile === 'v3' ? 'Spend with Schnorr alone or with both Schnorr and SHRINCS.'
+      : 'Hashcover · Either leaf can spend this output.';
   byId('session-reminder').hidden = saved;
   byId('open-settings').hidden = false;
 }
@@ -246,7 +253,7 @@ function restoreDialog() {
   Object.assign(words, {required: true, autocomplete: 'off', spellcheck: false, autocapitalize: 'none', rows: 4});
   const profile = document.createElement('select');
   for (const version of Object.keys(profileActions)) profile.add(new Option(wallet.walletProfiles[version], version));
-  const hint = el('p', 'Choose the profile from your backup. Backups made before Canopy v2 use the original wallet.', 'fine');
+  const hint = el('p', 'Choose the profile from your backup. Canopy v4 is the Hashstone P-521 experiment; backups made before Canopy v2 use the original wallet.', 'fine');
   hint.id = 'restore-profile-hint';
   profile.setAttribute('aria-describedby', hint.id);
   form.append(field('Wallet profile', profile), hint, field('Your 12 recovery words', words));
@@ -680,7 +687,8 @@ function receiveDialog() {
 
 function sendDialog(initial = {}) {
   const form = el('form');
-  const hybrid = profile === 'v3';
+  const hybrid = profile === 'v3' || profile === 'v4';
+  const hashstone = profile === 'v4';
   const defaultSelection = coinSelection();
   let selectedOutpoints = Object.hasOwn(initial, 'selectedOutpoints') ? initial.selectedOutpoints : defaultSelection.selectedOutpoints;
   const destination = input('text', {required: true, value: initial.address ?? '', placeholder: 'tb1…', autocomplete: 'off', spellcheck: false, autocapitalize: 'none'});
@@ -697,7 +705,8 @@ function sendDialog(initial = {}) {
   pendingField.hidden = !state?.mempoolSpendable;
   const mode = document.createElement('select');
   mode.add(new Option(hybrid ? 'Schnorr only' : 'Schnorr', 'schnorr'));
-  mode.add(hybrid ? new Option('Schnorr + SHRINCS', 'hybrid') : new Option('SHRINCS (larger signature)', 'shrincs'));
+  mode.add(hybrid ? new Option(hashstone ? 'P-521 + SHRINCS (Hashstone)' : 'Schnorr + SHRINCS', 'hybrid')
+    : new Option('SHRINCS (larger signature)', 'shrincs'));
   mode.value = initial.mode ?? (hybrid ? 'hybrid' : 'schnorr');
   const selectionField = el('div', '', 'coin-send-field');
   const selectionLabel = el('span');
@@ -731,7 +740,9 @@ function sendDialog(initial = {}) {
       mode: mode.value, includeUnconfirmed: pending.checked, selectedOutpoints };
     reviewDialog(values, await wallet.quote(values));
   }, 'Estimating fees…');
-  const signingHint = hybrid
+  const signingHint = hashstone
+    ? 'The Schnorr path uses one signature. The Hashstone path requires a P-521 signature plus SHRINCS; it verifies under the Hashstone draft and needs a Hashstone-enabled node to broadcast.'
+    : hybrid
     ? 'The Schnorr path uses one signature. The hybrid path requires a separate Schnorr signature plus SHRINCS, so it costs more in fees.'
     : 'Either signature can spend this input. SHRINCS signatures take more space and cost more in fees.';
   modal('Send test coins', el('p', signingHint, 'fine'), form);
@@ -746,7 +757,8 @@ function sendDialog(initial = {}) {
 
 function reviewDialog(values, quote) {
   const details = el('dl', '', 'review');
-  const signing = profile === 'v3' ? ['Signing path', values.mode === 'hybrid' ? 'Schnorr + SHRINCS' : 'Schnorr only']
+  const signing = profile === 'v3' || profile === 'v4'
+    ? ['Signing path', values.mode === 'hybrid' ? (profile === 'v4' ? 'P-521 + SHRINCS' : 'Schnorr + SHRINCS') : 'Schnorr only']
     : ['Signature', values.mode === 'shrincs' ? 'SHRINCS' : 'Schnorr'];
   for (const [label, value] of [
     ['Payment', `${sats(quote.amount)} sats`], ['Fee', `${sats(quote.fee)} sats`],
@@ -775,7 +787,8 @@ function reviewDialog(values, quote) {
   const loadSigned = button('Import signed PSBT', () => importPsbtDialog(values, quote));
   psbtTools.append(el('summary', 'Partially signed transaction (PSBT)'),
     el('p', 'Only a signed PSBT that matches this reviewed payment and spending path can be imported. Exported files contain transaction and address information.', 'fine'));
-  if (values.mode === 'hybrid') psbtTools.append(el('p', 'Each input requires both a Schnorr and a SHRINCS signature.', 'fine'));
+  if (values.mode === 'hybrid') psbtTools.append(el('p',
+    profile === 'v4' ? 'Each input requires both a P-521 and a SHRINCS signature.' : 'Each input requires both a Schnorr and a SHRINCS signature.', 'fine'));
   psbtTools.append(actions(exportDraft, loadSigned));
   const inputs = el('details', '', 'coin-review-ids');
   inputs.append(el('summary', (values.selectedOutpoints ? 'Manually selected' : 'Automatically selected') +
@@ -838,8 +851,12 @@ function signedDialog(signed, values, quote) {
     el('p', 'Broadcast to SHRINCSnet or download the signed transaction hex.'),
     el('p', 'Payment ' + sats(quote.amount) + ' sats. Total debit ' + sats(quote.amount + quote.fee) + ' sats.')
   );
-  if (profile === 'v3') {
-    body.append(el('p', values.mode === 'hybrid' ? 'Signed via the Schnorr + SHRINCS path.' : 'Signed via the Schnorr-only path.', 'fine'));
+  if (profile === 'v3' || profile === 'v4') {
+    body.append(el('p', values.mode === 'hybrid'
+      ? (profile === 'v4' ? 'Signed via the P-521 + SHRINCS path.' : 'Signed via the Schnorr + SHRINCS path.')
+      : 'Signed via the Schnorr-only path.', 'fine'));
+    if (profile === 'v4' && values.mode === 'hybrid')
+      body.append(el('p', 'Broadcasting a Hashstone spend requires a node that supports the Hashstone P-521 draft. Current SHRINCSnet nodes accept the Schnorr-only leaf.', 'fine'));
   }
   body.append(
     el('div', values.address, 'address'),
@@ -872,14 +889,16 @@ function settingsDialog() {
       const perAddress = profile !== 'v1';
       if (perAddress && !verified()) throw new Error('Wait for address discovery to finish before exporting the watched range.');
       const descriptors = await wallet.watchDescriptors();
-      const filename = profile === 'v3' ? 'canopy-v3-watch-only.txt' : 'canopy-watch-only.txt';
+      const filename = profile === 'v4' ? 'canopy-v4-hashstone-watch-only.txt'
+        : profile === 'v3' ? 'canopy-v3-watch-only.txt' : 'canopy-watch-only.txt';
       const save = button('Download descriptors', () => {
         downloadText(descriptors.receiveDescriptor + '\n' + descriptors.changeDescriptor, filename);
       }, 'primary');
       const description = perAddress
         ? `The file contains ${sats(descriptors.receiveCount)} receive and ${sats(descriptors.changeCount)} change descriptors, in that order. Each covers one address. Export again for later addresses.`
         : 'The first line covers receive addresses. The second covers change. Compatible software can derive addresses using these public descriptors.';
-      const compatibility = profile === 'v3' ? 'Import with software that supports Canopy v3 hybrid descriptors. ' : '';
+      const compatibility = profile === 'v4' ? 'Import with software that supports Hashstone P-521 descriptors. '
+        : profile === 'v3' ? 'Import with software that supports Canopy v3 hybrid descriptors. ' : '';
       modal('Watch-only descriptors', el('p', description), el('p', compatibility + 'Share the file only with wallets you trust.', 'fine'), save);
     }));
     rows.push(backup, watch);

@@ -25,6 +25,7 @@ const controller = await import("../web/controller.js");
 const id = "11".repeat(16);
 const originalId = "44".repeat(16);
 const hybridId = "77".repeat(16);
+const hashstoneId = "99".repeat(16);
 const vaultId = "test-vault";
 const txid = "22".repeat(32);
 const funding = "33".repeat(32);
@@ -478,7 +479,7 @@ test("fallback polls the first address while the rest derives and drops late dat
   }
 });
 
-test("v3 manual coin control preserves exact inputs and rejects stale or unapproved coins", async () => {
+test("v4 manual coin control preserves exact inputs and rejects stale or unapproved coins", async () => {
   const values = new Map();
   globalThis.localStorage = { getItem: key => values.get(key) ?? null, setItem: (key, value) => values.set(key, value) };
   let spent = false;
@@ -495,8 +496,8 @@ test("v3 manual coin control preserves exact inputs and rejects stale or unappro
   Object.assign(globalThis.walletTest, {
     async invoke(req) {
       if (req.op === "create") {
-        assert.equal(req.profile, "v3");
-        return { words, id: hybridId, profile: "v3" };
+        assert.equal(req.profile, "v4");
+        return { words, id: hashstoneId, profile: "v4" };
       }
       if (req.op === "lock") return {};
       if (req.op === "addresses") return { addresses: Array.from({ length: req.count }, (_, i) => address(req.branch, req.start + i)) };
@@ -523,10 +524,10 @@ test("v3 manual coin control preserves exact inputs and rejects stale or unappro
   });
   try {
     const opened = await controller.create();
-    assert.equal(opened.profile, "v3");
-    assert.equal(opened.id, hybridId);
+    assert.equal(opened.profile, "v4");
+    assert.equal(opened.id, hashstoneId);
     const snapshot = await controller.sync();
-    assert.equal(snapshot.profile, "v3");
+    assert.equal(snapshot.profile, "v4");
     assert.equal(snapshot.freshWallet, true);
     assert.deepEqual(snapshot.coins, [
       { ...first, address: address(0, 0), branch: 0, index: 0 },
@@ -576,7 +577,7 @@ test("saved previews survive failed background scans and stay scoped to the unlo
     removeItem: key => values.delete(key)
   };
   const alphabet = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
-  const fingerprints = { v1: originalId, v2: id, v3: hybridId };
+  const fingerprints = { v1: originalId, v2: id, v3: hybridId, v4: hashstoneId };
   const derive = (profile, branch, index) => "tb1z" + "q".repeat(54) +
     alphabet[Number(profile[1])] + alphabet[branch] + alphabet[index >> 5] + alphabet[index & 31];
   const cacheKey = (record, profile) => "shrincsnet-wallet/snapshot-cache/v1/" + record + "/" + profile;
@@ -609,9 +610,10 @@ test("saved previews survive failed background scans and stay scoped to the unlo
         case "lock": active = undefined; return {};
         case "addresses":
           requests.push(req);
+          const entrySize = active === "v1" ? 0 : active === "v4" ? 114 : 48;
           return {
             addresses: Array.from({ length: req.count }, (_, i) => derive(active, req.branch, req.start + i)),
-            cache: active === "v1" ? undefined : Buffer.alloc(req.count * 48 + 32, 0x11).toString("base64")
+            cache: active === "v1" ? undefined : Buffer.alloc(req.count * entrySize + 32, 0x11).toString("base64")
           };
         default: throw new Error("Unexpected engine action " + req.op);
       }
@@ -732,6 +734,17 @@ test("saved previews survive failed background scans and stay scoped to the unlo
     assert.equal((await controller.unlock("updated password")).profile, "v3");
     assert.equal(controller.cachedSnapshot().id, hybridId);
 
+    await controller.switchProfile("v4", () => assert.fail("Unscanned profiles have no preview."));
+    assert.equal(controller.cachedSnapshot(), undefined);
+    const hashstone = await controller.sync();
+    assert.equal(hashstone.address, derive("v4", 0, 0));
+    assert.equal(hashstone.id, hashstoneId);
+    await persisted(cacheKey("new-cache-vault", "v4"));
+    await persisted("shrincsnet-wallet/address-cache/v4/new-cache-vault/0/0");
+    await controller.lock();
+    assert.equal((await controller.unlock("updated password")).profile, "v4");
+    assert.equal(controller.cachedSnapshot().id, hashstoneId);
+
     const back = Promise.withResolvers();
     await controller.switchProfile("v2", back.resolve);
     assert.equal((await back.promise).id, id);
@@ -745,7 +758,9 @@ test("saved previews survive failed background scans and stay scoped to the unlo
     assert.equal(values.has(cacheKey("new-cache-vault", "v1")), false);
     assert.equal(values.has(cacheKey("new-cache-vault", "v2")), false);
     assert.equal(values.has(cacheKey("new-cache-vault", "v3")), false);
+    assert.equal(values.has(cacheKey("new-cache-vault", "v4")), false);
     assert.equal(values.has("shrincsnet-wallet/address-cache/v3/new-cache-vault/0/0"), false);
+    assert.equal(values.has("shrincsnet-wallet/address-cache/v4/new-cache-vault/0/0"), false);
   } finally {
     await controller.lock();
   }

@@ -170,6 +170,7 @@ try {
   await page.goto(url);
   await page.getByRole("button", { name: "Create test wallet" }).click();
   await page.getByRole("heading", { name: "Wallet overview" }).waitFor();
+  await page.locator("#wallet-profile").getByText("Canopy v4 · Hashstone P-521 + SHRINCS", { exact: true }).waitFor();
   await page.getByText("Live · Block 2,040").waitFor({ timeout: 240_000 });
   assert.equal(evidence.subscriptions.size, 40);
   const subscriptionBatches = evidence.batches.filter(batch => batch.every(method => method === "blockchain.scripthash.subscribe"));

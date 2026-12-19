@@ -125,29 +125,31 @@ test("rejects helper wallet mismatches and recovers a crashed lane without its l
   await Promise.all(jobs);
 });
 
-test("v3 helpers must return the expected profile even when the fingerprint matches", async t => {
-  const { pool, calls, workers } = fixture(t, { profile: "v3", cores: 6 });
-  const jobs = [0, 4, 8].map(start => pool.derive(batch(start)));
-  assert.equal(workers.length, 2);
-  for (const worker of workers) {
-    const request = worker.requests[0];
-    assert.equal(request.walletId, id);
-    assert.equal(request.profile, "v3");
-    assert.deepEqual(request.request, { op: "restore", words, profile: "v3" });
-  }
-  workers[0].reply(restore);
-  assert.equal(workers[0].terminated, true);
-  workers[1].reply({ ...restore, profile: "v3" });
-  assert.deepEqual(workers[1].requests[1].request, batch(4));
-  workers[1].reply({ ok: true, cache: "v3-4" });
-  workers[1].reply({ ok: true, cache: "v3-8" });
-  for (const [index, start] of [0, 4, 8].entries()) {
-    await yieldTurn();
-    assert.deepEqual(calls[index].request, index ? { ...batch(start), cache: `v3-${start}` } : batch(start));
-    calls[index].done();
-  }
-  await Promise.all(jobs);
-});
+for (const profile of ["v3", "v4"]) {
+  test(`${profile} helpers must return the expected profile even when the fingerprint matches`, async t => {
+    const { pool, calls, workers } = fixture(t, { profile, cores: 6 });
+    const jobs = [0, 4, 8].map(start => pool.derive(batch(start)));
+    assert.equal(workers.length, 2);
+    for (const worker of workers) {
+      const request = worker.requests[0];
+      assert.equal(request.walletId, id);
+      assert.equal(request.profile, profile);
+      assert.deepEqual(request.request, { op: "restore", words, profile });
+    }
+    workers[0].reply(restore);
+    assert.equal(workers[0].terminated, true);
+    workers[1].reply({ ...restore, profile });
+    assert.deepEqual(workers[1].requests[1].request, batch(4));
+    workers[1].reply({ ok: true, cache: `${profile}-4` });
+    workers[1].reply({ ok: true, cache: `${profile}-8` });
+    for (const [index, start] of [0, 4, 8].entries()) {
+      await yieldTurn();
+      assert.deepEqual(calls[index].request, index ? { ...batch(start), cache: `${profile}-${start}` } : batch(start));
+      calls[index].done();
+    }
+    await Promise.all(jobs);
+  });
+}
 
 test("startup timeout leaves unassigned work free for the signer and retires the silent helper", async t => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
@@ -264,10 +266,14 @@ async function checkWorker(t, profile, signerWallet) {
   }
 }
 
-for (const profile of ["v2", "v3"]) {
+for (const profile of ["v2", "v3", "v4"]) {
   test(`a derivation worker only restores Canopy ${profile} once and exports address caches`,
     t => checkWorker(t, profile, { ...restore, profile }));
 }
 test("a derivation worker denies addresses when v3 restore returns v2", t => checkWorker(t, "v3", restore));
 test("a derivation worker denies addresses for an unexpected v3 fingerprint",
   t => checkWorker(t, "v3", { ...restore, profile: "v3", id: "66".repeat(16) }));
+test("a derivation worker denies addresses when v4 restore returns v3",
+  t => checkWorker(t, "v4", { ...restore, profile: "v3" }));
+test("a derivation worker denies addresses for an unexpected v4 fingerprint",
+  t => checkWorker(t, "v4", { ...restore, profile: "v4", id: "66".repeat(16) }));

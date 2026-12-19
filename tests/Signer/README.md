@@ -8,7 +8,7 @@ From the wallet repository root with .NET 10 and the pinned NBitcoin dependency 
 dotnet run -c Release --project tests/Signer -- /tmp/shrincsnet-signer-vectors.json
 ```
 
-This checks the recovery vectors for [Canopy v1](recovery-v1.json), [Canopy v2](recovery-v2.json), and [Canopy v3](recovery-v3.json), along with watch-only reconstruction, PSBT imports, exact fees, coin selection, and rejection of changed funding transactions, amounts, keys and duplicate outpoints. The v3 tests cover the ordinary Schnorr and hybrid paths. The hybrid witness contains the SHRINCS signature, the second Schnorr signature, the 84-byte script, and the 33-byte control block, in that order. The tests remove, corrupt, and swap the signatures and confirm the interpreter and PSBT import reject each case.
+This checks the recovery vectors for [Canopy v1](recovery-v1.json), [Canopy v2](recovery-v2.json), [Canopy v3](recovery-v3.json), and [Canopy v4](recovery-v4.json), along with watch-only reconstruction, PSBT imports, exact fees, coin selection, and rejection of changed funding transactions, amounts, keys and duplicate outpoints. The v3 and v4 tests cover the ordinary Schnorr and hybrid paths. The v3 hybrid witness contains the SHRINCS signature, the second Schnorr signature, the 84-byte script, and the 33-byte control block, in that order. The v4 hybrid witness contains the SHRINCS signature (5,777 bytes), the packed66 P-521 signature (132 bytes), the 118-byte Hashstone script, and the 33-byte control block. Both profiles' tests remove, corrupt, and swap the signatures and confirm the interpreter and PSBT import reject each case.
 
 Use Python 3.14 and the pinned [SHRINCSnet node](https://github.com/shrincsnet/bitcoin-dev/tree/52785a92f5cbfa7af4be66354b151d7717b0b38f) to independently rederive the addresses, verify signatures and proofs, and check that changing another input's amount or the recipient amount invalidates each signature.
 
@@ -19,7 +19,7 @@ git -C /tmp/shrincsnet-node checkout --detach FETCH_HEAD
 python3 -B tests/Signer/verify.py /tmp/shrincsnet-node /tmp/shrincsnet-signer-vectors.json
 ```
 
-Pass `--recovery-v2` or `--recovery-v3` in place of the signer fixture filename to print that profile's independently derived recovery vectors.
+The Python verifier independently rederives all keys and verifies every v1–v4 transaction, including P-521 signatures for v4. The pinned SHRINCSnet node predates Hashstone P-521, so the optional C++ interpreter check is skipped for v4 and covers the six v1–v3 transactions. Pass `--recovery-v2`, `--recovery-v3`, or `--recovery-v4` in place of the signer fixture filename to print that profile's independently derived recovery vectors.
 
 To also run the C++ interpreter from the same commit, use Linux with CMake, Ninja, a C++23 compiler and the node's build dependencies installed.
 
@@ -35,4 +35,4 @@ g++ -std=c++23 -O2 -I/tmp/shrincsnet-node/src -I/tmp/shrincsnet-node-build/src \
 python3 -B tests/Signer/verify.py /tmp/shrincsnet-node /tmp/shrincsnet-signer-vectors.json /tmp/shrincsnet-verify
 ```
 
-The interpreter enables P2MR and both Hashcover flags. It checks all six three-input transactions and 69 mutations covering prevout amounts, payment amounts, Merkle proofs, and hybrid signatures. The scripts use synthetic funding and run offline after the dependencies are available.
+The C++ interpreter enables P2MR and both Hashcover flags. For v1–v3 it checks all six three-input transactions and rejects mutations covering prevout amounts, payment amounts, Merkle proofs, and hybrid signatures. The scripts use synthetic funding and run offline after the dependencies are available.
