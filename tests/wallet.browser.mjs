@@ -878,7 +878,9 @@ try {
   await waitForLiveBalance(recovered, '95,000');
   await recovered.locator('#canopy-addresses').getByRole('button', {name: new RegExp('Receive / 0 ' + v5Address)}).click();
   const v5Tree = recovered.locator('#canopy-tree');
-  const v5Tabs = v5Tree.getByRole('tablist', {name: 'Spend paths'}).getByRole('tab');
+  const v5Paths = v5Tree.getByRole('tablist', {name: 'Spend paths'});
+  await v5Paths.waitFor();
+  const v5Tabs = v5Paths.getByRole('tab');
   assert.equal(await v5Tabs.count(), 1);
   assert.equal(await v5Tabs.first().getAttribute('aria-label'), 'P-521 + SHRINCS');
   await v5Tabs.first().click();
