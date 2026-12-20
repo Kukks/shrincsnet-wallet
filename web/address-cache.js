@@ -3,9 +3,12 @@ const encoder = new TextEncoder();
 const salts = Object.freeze({
   v2: encoder.encode("Canopy v2 address cache"),
   v3: encoder.encode("Canopy v3 address cache"),
-  v4: encoder.encode("Canopy v4 address cache")
+  v4: encoder.encode("Canopy v4 address cache"),
+  "v4-v5": encoder.encode("Canopy v5 No-secp address cache"),
+  "v4-v6": encoder.encode("Canopy v6 dual-hybrid address cache"),
+  "v4-v7": encoder.encode("Canopy v7 No-NIST address cache")
 });
-const entrySizes = Object.freeze({ v2: 48, v3: 48, v4: 48 + 66 });
+const entrySizes = Object.freeze({ v2: 48, v3: 48, v4: 48 + 66, "v4-v5": 48 + 66, "v4-v6": 48 + 66, "v4-v7": 48 });
 const ivSize = 12;
 const gcmTagSize = 16;
 const maxAddresses = 500;

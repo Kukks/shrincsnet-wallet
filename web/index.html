@@ -20,6 +20,7 @@
     <a class="brand" href="./" aria-label="Canopy home"><img src="./assets/canopy.svg" width="36" height="36" alt="">Canopy</a>
     <div class="topright">
       <a class="testnet" href="https://shrincsnet.com/" target="_blank" rel="noopener noreferrer">SHRINCSnet</a>
+      <button id="open-policy" type="button" class="quiet" hidden>Policy</button>
       <button id="open-settings" type="button" class="quiet" hidden>Settings</button>
     </div>
   </header>
@@ -34,7 +35,7 @@
         <div class="setup-content">
           <span class="kicker"><span class="sun-dot"></span> TEST NETWORK</span>
           <h1 id="welcome-title">Your test coins.<br>Your keys.</h1>
-          <p>Send and receive on SHRINCSnet. Spend with Schnorr alone or use the hybrid path that requires SHRINCS and P-521 under Hashstone.</p>
+          <p>Send and receive on SHRINCSnet. Rotate between everyday and high-assurance P2MR policies without replacing your wallet.</p>
           <p class="fine">Use a fresh test wallet and valueless test coins. Never enter a real wallet phrase.</p>
           <div class="actions">
             <button type="button" id="create" class="primary">Create test wallet</button>
@@ -98,6 +99,8 @@
               <div class="canopy-watch-controls">
                 <label class="canopy-sr-only" for="canopy-address-query">Find a watched address</label>
                 <input type="search" id="canopy-address-query" placeholder="Find an address or index" spellcheck="false">
+                <label class="canopy-sr-only" for="canopy-policy-filter">Filter by policy</label>
+                <select id="canopy-policy-filter"><option value="all">All policies</option></select>
                 <label class="canopy-sr-only" for="canopy-address-filter">Filter watched addresses</label>
                 <select id="canopy-address-filter"><option value="all">All addresses</option><option value="receive">Receive</option><option value="change">Change</option><option value="used">Used</option></select>
               </div>

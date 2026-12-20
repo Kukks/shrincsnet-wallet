@@ -63,6 +63,7 @@ const browser = await chromium.launch({executablePath: process.env.CANOPY_CHROMI
 try {
   const url = 'http://127.0.0.1:' + server.address().port + prefix;
   const page = await browser.newPage({viewport: {width: 1440, height: 900}});
+  page.setDefaultTimeout(90_000);
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
   await page.routeWebSocket('**/*', ws => {

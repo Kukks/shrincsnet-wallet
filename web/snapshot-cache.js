@@ -1,5 +1,6 @@
 const prefix = "shrincsnet-wallet/snapshot-cache/v1/";
 const profiles = ["v1", "v2", "v3", "v4"];
+const policies = ["v1", "v2", "v3", "v4", "v5", "v6", "v7"];
 const phases = ["used", "issued", "receive", "change", "lookahead"];
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true });
@@ -87,15 +88,17 @@ function transaction(tx) {
   };
 }
 
-function position(row) {
+function position(row, fallbackPolicy) {
   return { address: matching(row.address, address), branch: integer(row.branch, 0, 1),
-    index: integer(row.index, 0, 499) };
+    index: integer(row.index, 0, 499), policy: policies.includes(row.policy) ? row.policy : fallbackPolicy };
 }
 
 function project(snapshot) {
+  const fallbackPolicy = policies.includes(snapshot.policy) ? snapshot.policy
+    : policies.includes(snapshot.profile) ? snapshot.profile : undefined;
   let detailBudget = 2_000;
   const watched = items(snapshot.watched, 1_000).map(row => {
-    const { branch, ...location } = position(row);
+    const { branch, ...location } = position(row, fallbackPolicy);
     const confirmed = integer(row.confirmed);
     const pending = signed(row.pending);
     const utxos = branch === 0 ? items(row.utxos, detailBudget) : [];
@@ -110,17 +113,28 @@ function project(snapshot) {
       history: history.filter(tx => tx.delta > 0).map(transaction)
     };
   });
-  return {
+  const result = {
     id: matching(snapshot.id, walletId), height: integer(snapshot.height),
+    policy: fallbackPolicy,
     address: snapshot.address === null ? null : matching(snapshot.address, address),
     receiveIndex: integer(snapshot.receiveIndex, 0, 499), changeIndex: integer(snapshot.changeIndex, 0, 499),
     balance: integer(snapshot.balance), confirmed: integer(snapshot.confirmed), pending: signed(snapshot.pending),
     spendable: integer(snapshot.spendable), mempoolSpendable: integer(snapshot.mempoolSpendable),
     reservedConfirmed: integer(snapshot.reservedConfirmed), reservedUnconfirmed: integer(snapshot.reservedUnconfirmed),
-    coins: items(snapshot.coins, 500).map(coin => ({ ...output(coin), ...position(coin) })),
+    coins: items(snapshot.coins, 500).map(coin => ({ ...output(coin), ...position(coin, fallbackPolicy) })),
     activity: items(snapshot.activity, 500).map(tx => ({ ...transaction(tx), outgoing: flag(tx.outgoing) })),
     watched
   };
+  if (snapshot.cursors && typeof snapshot.cursors === "object" && !Array.isArray(snapshot.cursors)) {
+    const cursors = {};
+    for (const [policy, pair] of Object.entries(snapshot.cursors)) {
+      if (!policies.includes(policy) || !Array.isArray(pair) || pair.length !== 2) continue;
+      cursors[policy] = [integer(pair[0], 0, 499), integer(pair[1], 0, 499)];
+    }
+    if (Object.keys(cursors).length) result.cursors = cursors;
+  }
+  if (fallbackPolicy) result.policy = fallbackPolicy;
+  return result;
 }
 
 function retire(name) {

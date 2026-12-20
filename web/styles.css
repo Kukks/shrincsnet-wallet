@@ -108,6 +108,27 @@ dialog[open] > .modal-head {
   color: var(--forest);
   font-weight: 680;
 }
+.policy-grid { display: grid; gap: 10px; }
+.policy-card {
+  display: grid;
+  gap: 8px;
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: #f8fbf6;
+}
+.policy-card[data-active] {
+  border-color: #4e8d74;
+  background: #e7f2e9;
+  box-shadow: inset 3px 0 0 #28775b;
+}
+.policy-card-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.policy-card-head h3 { margin: 0; font-size: 17px; letter-spacing: -.02em; }
+.policy-card-head .profile-label { margin: 0; padding: 3px 7px; border-radius: 6px; background: #d5e9da; font-size: 11px; text-transform: uppercase; letter-spacing: .08em; }
+.policy-card p { margin: 0; }
+.policy-summary { color: var(--forest-dark); font-weight: 650; }
+.policy-leaves { display: flex; flex-wrap: wrap; gap: 6px; padding: 0; margin: 2px 0 0; list-style: none; }
+.policy-leaves li { padding: 4px 8px; border: 1px solid #c4dacd; border-radius: 999px; background: white; color: #315b4d; font-size: 12px; }
 .close { background: var(--canvas); border-color: var(--line); min-width: 44px; padding: 4px; font-size: 24px; line-height: 1; color: var(--forest-dark); }
 form, .fields { display: grid; gap: 12px; }
 dialog p:last-child { margin-bottom: 0; }
@@ -155,6 +176,7 @@ details summary { color: var(--forest-dark); cursor: pointer; font-weight: 620; 
 }
 @media (max-width: 395px) {
   .setup-content .actions button { width: 100%; }
+  .testnet { display: none; }
   .topright { gap: 6px; }
   .footer { flex-wrap: wrap; }
   .words { columns: 2; }

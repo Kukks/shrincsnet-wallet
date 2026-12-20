@@ -106,6 +106,23 @@ test("v4 caches store SHRINCS and P-521 keys separately from v3", async () => {
   assert.equal(entries.size, 0);
 });
 
+test("policy caches are isolated and v7 uses the SHRINCS-only key layout", async () => {
+  const v5 = createCache(words, walletId, recordId, "v4-v5");
+  const v6 = createCache(words, walletId, recordId, "v4-v6");
+  const v7 = createCache(words, walletId, recordId, "v4-v7");
+  const p521Batch = Buffer.alloc(4 * (48 + 66) + 32, 0x33).toString("base64");
+  const shrincsBatch = Buffer.alloc(4 * 48 + 32, 0x44).toString("base64");
+  await v5.write(0, 0, 4, p521Batch);
+  assert.equal(await v6.read(0, 0, 4), undefined);
+  assert.equal(await v7.read(0, 0, 4), undefined);
+  assert.equal(await v7.write(0, 0, 4, p521Batch), undefined);
+  await v7.write(0, 0, 4, shrincsBatch);
+  assert.equal(await v7.read(0, 0, 4), shrincsBatch);
+  assert.equal(await v5.read(0, 0, 4), p521Batch);
+  clearAddressCache(recordId);
+  assert.equal(entries.size, 0);
+});
+
 test("closing the cache invalidates pending writes and unavailable storage is optional", async () => {
   const cache = createAddressCache(words, walletId, recordId);
   assert.equal(await cache.write(0, 500, 4, batch), undefined);

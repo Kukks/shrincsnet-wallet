@@ -235,6 +235,108 @@ def derive_output(seed, profile, branch, index):
         output["p521Path"] = f"{format_path(p521_path)}/{branch}/{index}"
     return output
 
+def derive_registry_output(seed, policy, branch, index):
+    purpose = {"v4": 1852, "v5": 1853, "v6": 1854, "v7": 1855}[policy]
+    schnorr_path = (1212433201, 1, 0, purpose)
+    p521_path = (1212433201, 1, 4, purpose)
+    def hardened_path(path):
+        return "m/" + "/".join(f"{step}'" for step in path)
+    child = schnorr_child(seed, schnorr_path, branch, index)
+    schnorr = compressed(child[:32])[1:]
+    shrincs = shrincs_public(seed, schnorr_path, branch, index, policy)
+    p521 = p521_derive_public(seed, p521_path, branch, index)
+    scripts = {
+        "schnorr": b"\x20" + schnorr + b"\xac",
+        "schnorr-shrincs": b"\x20" + schnorr + b"\xad\x30" + shrincs + b"\xd2",
+        "p521-shrincs": bytes([66]) + p521 + b"\xad\x30" + shrincs + b"\xd2",
+    }
+    modes = {
+        "v4": ["schnorr", "p521-shrincs"],
+        "v5": ["p521-shrincs"],
+        "v6": ["schnorr-shrincs", "p521-shrincs"],
+        "v7": ["schnorr-shrincs"],
+    }[policy]
+    leaves = [tagged(b"TapLeaf", bytes([0xc0, len(scripts[mode])]) + scripts[mode]) for mode in modes]
+    root = leaves[0] if len(leaves) == 1 else tagged(b"TapBranch", b"".join(sorted(leaves)))
+    return {
+        "branch": branch,
+        "index": index,
+        "policy": policy,
+        "address": encode_segwit_address("tb", 2, root),
+        "root": root.hex(),
+        "schnorrPath": f"{hardened_path(schnorr_path)}/{branch}/{index}",
+        "p521Path": f"{hardened_path(p521_path)}/{branch}/{index}",
+        "shrincsPath": f"m/360'/1'/{purpose}'/{branch}'/{index}'",
+        "scripts": {mode: scripts[mode].hex() for mode in modes},
+    }
+
+def verify_registry_input(tx, prevouts, input_index, expected, required_mode=None):
+    prevout = prevouts[input_index]
+    assert bytes(prevout.scriptPubKey) == b"\x52\x20" + bytes.fromhex(expected["root"])
+    *signatures, script, control = tx.wit.vtxinwit[input_index].scriptWitness.stack
+    script_mode = next((mode for mode, hex_script in expected["scripts"].items() if bytes.fromhex(hex_script) == script), None)
+    assert script_mode is not None
+    if required_mode is not None:
+        assert script_mode == required_mode
+    leaf = tagged(b"TapLeaf", bytes([0xc0, len(script)]) + script)
+    if len(expected["scripts"]) == 1:
+        assert control == b"\xc1" and leaf.hex() == expected["root"]
+    else:
+        assert len(control) == 33 and control[0] == 0xc1
+        root = tagged(b"TapBranch", b"".join(sorted([leaf, control[1:]])))
+        assert root.hex() == expected["root"]
+
+    checks = []
+    if script_mode == "p521-shrincs":
+        assert len(signatures) == 2 and len(signatures[0]) == 5777 and signatures[0][0] == 255
+        assert len(signatures[1]) == 132 and script[67] == 0xad and script[68] == 48 and script[-1] == 0xd2
+        checks.append((3, lambda message: shrincs_verify(message, signatures[0], b"bitcoin/tapscript", script[69:-1])))
+        checks.append((4, lambda message: p521_verify(script[1:67], message, signatures[1])))
+    elif script_mode == "schnorr-shrincs":
+        assert len(signatures) == 2 and len(signatures[0]) == 5777 and signatures[0][0] == 255
+        assert len(signatures[1]) == 64 and script[33] == 0xad and script[34] == 48 and script[-1] == 0xd2
+        checks.append((3, lambda message: shrincs_verify(message, signatures[0], b"bitcoin/tapscript", script[35:-1])))
+        checks.append((0, lambda message: verify_schnorr(script[1:33], signatures[1], message)))
+    else:
+        assert script_mode == "schnorr" and len(signatures) == 1 and len(signatures[0]) == 64
+        checks.append((0, lambda message: verify_schnorr(script[1:33], signatures[0], message)))
+
+    def digest(transaction, outputs, key_version):
+        return TaprootSignatureHash(transaction, outputs, 0, input_index, scriptpath=True,
+                                    leaf_script=script, leaf_ver=0xc0, key_version=key_version, codeseparator_pos=0xffffffff)
+
+    changed = copy.deepcopy(tx)
+    changed.vout[0].nValue += 1
+    changed_prevouts = copy.deepcopy(prevouts)
+    changed_prevouts[input_index].nValue += 1
+    for key_version, verify in checks:
+        assert verify(digest(tx, prevouts, key_version))
+        assert not verify(digest(changed, prevouts, key_version))
+        assert not verify(digest(tx, changed_prevouts, key_version))
+
+def verify_registry_transaction(seed, transaction_hex, prevout_hex, inputs, change_policy, label):
+    tx = decode(CTransaction, transaction_hex)
+    prevouts = [decode(CTxOut, item) for item in prevout_hex]
+    assert len(prevouts) == len(tx.vin) == len(inputs) and len(tx.vout) == 2
+    assert sum(output.nValue for output in prevouts) - sum(output.nValue for output in tx.vout) == 2 * tx.get_vsize()
+    change = derive_registry_output(seed, change_policy, 1, 1)
+    assert bytes(tx.vout[1].scriptPubKey) == b"\x52\x20" + bytes.fromhex(change["root"])
+    expected_inputs = [(policy, index, mode, derive_registry_output(seed, policy, 0, index))
+                       for policy, index, mode in inputs]
+    matched = set()
+    for input_index, prevout in enumerate(prevouts):
+        script = bytes(prevout.scriptPubKey)
+        assert len(script) == 34 and script[:2] == b"\x52\x20"
+        root = script[2:].hex()
+        match = next(((policy, index, mode, expected) for policy, index, mode, expected in expected_inputs
+                      if expected["root"] == root and (policy, index) not in matched), None)
+        assert match is not None
+        policy, index, mode, expected = match
+        verify_registry_input(tx, prevouts, input_index, expected, mode)
+        matched.add((policy, index))
+    assert len(matched) == len(expected_inputs)
+    print(f"Canopy policy registry {label}: verified keys, proofs, signatures, change and exact fee.")
+
 def verify_transaction(seed, profile, vector, coins):
     tx = decode(CTransaction, vector["transaction"])
     prevouts = [decode(CTxOut, item) for item in vector["prevouts"]]
@@ -363,3 +465,20 @@ else:
         verify_profile(seed, words, "v3", fixture["hybrid"])
     if "hashstone" in fixture:
         verify_profile(seed, words, "v4", fixture["hashstone"])
+    if "registry" in fixture:
+        registry = fixture["registry"]
+        for policy in ("v4", "v5", "v6", "v7"):
+            expected = derive_registry_output(seed, policy, 0, 10)
+            assert registry["addresses"][policy] == expected["address"]
+        assert registry["recoveryV5Address"] == derive_registry_output(seed, "v5", 0, 0)["address"]
+        verify_registry_transaction(
+            seed, registry["mixedTransaction"], registry["mixedPrevouts"],
+            [("v4", 10, "p521-shrincs"), ("v5", 10, "p521-shrincs"),
+             ("v6", 10, "p521-shrincs"), ("v7", 10, "schnorr-shrincs")],
+            "v6", "mixed v4-v7")
+        verify_registry_transaction(
+            seed, registry["v5Transaction"], [registry["v5Prevout"]],
+            [("v5", 10, "p521-shrincs")], "v5", "v5")
+        verify_registry_transaction(
+            seed, registry["v7Transaction"], [registry["v7Prevout"]],
+            [("v7", 10, "schnorr-shrincs")], "v7", "v7")

@@ -151,6 +151,33 @@ for (const profile of ["v3", "v4"]) {
   });
 }
 
+test("v4 helpers retain the policy of each derivation batch", async t => {
+  const { pool, calls, workers } = fixture(t, { profile: "v4", cores: 6 });
+  const jobs = [
+    { ...batch(0), policy: "v5" },
+    { ...batch(4), policy: "v6" },
+    { ...batch(8), policy: "v7" }
+  ].map(request => pool.derive(request));
+  assert.equal(workers.length, 2);
+  for (const worker of workers) worker.reply({ ...restore, profile: "v4" });
+  assert.deepEqual(workers.map(worker => worker.requests[1].request), [
+    { op: "addresses", branch: 0, start: 4, count: 4, policy: "v6" },
+    { op: "addresses", branch: 0, start: 8, count: 4, policy: "v7" }
+  ]);
+  workers[0].reply({ ok: true, cache: "cache-v6" });
+  workers[1].reply({ ok: true, cache: "cache-v7" });
+  calls[0].done();
+  for (const [index, request, cache] of [
+    [1, { ...batch(4), policy: "v6" }, "cache-v6"],
+    [2, { ...batch(8), policy: "v7" }, "cache-v7"]
+  ]) {
+    await yieldTurn();
+    assert.deepEqual(calls[index].request, { ...request, cache });
+    calls[index].done();
+  }
+  await Promise.all(jobs);
+});
+
 test("startup timeout leaves unassigned work free for the signer and retires the silent helper", async t => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const { pool, calls, workers } = fixture(t, { memory: 4 });

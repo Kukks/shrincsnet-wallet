@@ -9,6 +9,7 @@ const treeView = byId('canopy-tree');
 const rowsView = byId('canopy-addresses');
 const search = byId('canopy-address-query');
 const filter = byId('canopy-address-filter');
+const policyFilter = byId('canopy-policy-filter');
 const inspector = byId('canopy-inspector');
 const inspectorBody = byId('canopy-inspector-body');
 const inspectorTitle = byId('canopy-inspector-title');
@@ -47,6 +48,7 @@ const bytes = hex => number.format(hex.length / 2) + ' B';
 const brief = (text, head = 14, tail = 8) =>
   text.length <= head + tail ? text : text.slice(0, head) + '…' + text.slice(-tail);
 const pathName = row => (row.branch === 0 ? 'Receive' : 'Change') + ' / ' + row.index;
+const policyName = row => row.policy ? wallet.policyLabel(row.policy) : '';
 const phaseNames = { receive: 'Issued', change: 'Issued', lookahead: 'Lookahead', used: 'Used', issued: 'Issued' };
 
 function copyControl(text, label) {
@@ -147,11 +149,11 @@ function paintBranches(graph, leaves) {
   branches.setAttribute('role', 'tablist');
   branches.setAttribute('aria-label', 'Spend paths');
   const panels = node('div', '', 'canopy-leaf-panels');
-  const choices = leaves.map(leaf => {
+  const choices = leaves.map((leaf, index) => {
     const hybrid = leaf.name === hybridLeaf;
     const hashstone = leaf.name === hashstoneLeaf;
     const pq = hybrid || hashstone || leaf.name === 'SHRINCS';
-    const id = pq ? 'canopy-leaf-pq' : 'canopy-leaf-schnorr';
+    const id = 'canopy-leaf-' + index;
     const tab = control('', () => activate(leaf.name), 'canopy-branch ' + (pq ? 'canopy-branch-pq' : '') +
       (hashstone ? ' canopy-branch-hashstone' : ''));
     tab.id = id + '-tab';
@@ -206,7 +208,9 @@ function paintBranches(graph, leaves) {
 function paintTree(row, tree) {
   const header = node('div', '', 'canopy-tree-context');
   const identity = node('div');
-  identity.append(node('span', pathName(row), 'canopy-path'), node('code', tree.address));
+  identity.append(node('span', pathName(row), 'canopy-path'));
+  if (policyName(row)) identity.append(node('span', policyName(row), 'canopy-policy-chip'));
+  identity.append(node('code', tree.address));
   header.append(identity, copyControl(tree.address, 'address'));
   const browse = control('Browse watched addresses', () => {
     const heading = byId('canopy-watch-title');
@@ -230,17 +234,21 @@ function paintTree(row, tree) {
   treeView.replaceChildren(header, browse, graph, commitment);
   if (tree.derivation) {
     const { profile, schnorrPath, hybridSchnorrPath, p521Path, shrincsPath } = tree.derivation;
+    const schnorrLabel = tree.leaves.some(leaf => leaf.name === 'Schnorr') ? 'Schnorr only · BIP32' : 'Schnorr · BIP32';
     const derivation = detailBlock('Key derivation · ' + profile, 'canopy-commitment');
-    if (p521Path) {
-      derivation.append(dataRow('Schnorr only · BIP32', schnorrPath),
+    if (p521Path && schnorrPath) {
+      derivation.append(dataRow(schnorrLabel, schnorrPath),
         dataRow('P-521 · libp521/v4 HD', p521Path),
         dataRow('SHRINCS · Hardened per address', shrincsPath));
+    } else if (p521Path) {
+      derivation.append(dataRow('P-521 · libp521/v4 HD', p521Path),
+        dataRow('SHRINCS · Hardened per address', shrincsPath));
     } else if (hybridSchnorrPath) {
-      derivation.append(dataRow('Schnorr only · BIP32', schnorrPath), dataRow('Hybrid Schnorr · BIP32', hybridSchnorrPath),
+      derivation.append(dataRow(schnorrLabel, schnorrPath), dataRow('Hybrid Schnorr · BIP32', hybridSchnorrPath),
         dataRow('Hybrid SHRINCS · Hardened per address', shrincsPath));
     } else {
-      derivation.append(dataRow('Schnorr · BIP32', schnorrPath),
-        dataRow(profile === 'Canopy v2' ? 'SHRINCS · Hardened per address' : 'SHRINCS · Hash-only', shrincsPath));
+      if (schnorrPath) derivation.append(dataRow(schnorrLabel, schnorrPath));
+      derivation.append(dataRow(profile === 'Canopy v2' || profile === 'Canopy v7' ? 'SHRINCS · Hardened per address' : 'SHRINCS · Hash-only', shrincsPath));
     }
     treeView.append(derivation);
   }
@@ -268,7 +276,7 @@ async function selectAddress(row, focus = false) {
   treeView.replaceChildren(header, node('p', 'Deriving TapTree…', 'canopy-state'));
   if (focus && narrowTree.matches) revealTree();
   try {
-    const tree = await invoke({ op: 'tree', branch: row.branch, index: row.index });
+    const tree = await invoke({ op: 'tree', branch: row.branch, index: row.index, policy: row.policy });
     if (request !== treeRequest) return;
     if (tree.address !== row.address) throw new Error('The derived address did not match the watched address.');
     shownTree = tree;
@@ -283,12 +291,14 @@ async function selectAddress(row, focus = false) {
 
 function paintAddresses() {
   const query = search.value.trim().toLowerCase();
-  const matchFilter = row => filter.value === 'all' ||
+  const matchFilter = row => (policyFilter.value === 'all' || (row.policy ?? snapshotId) === policyFilter.value) &&
+    (filter.value === 'all' ||
     filter.value === 'used' && row.used ||
     filter.value === 'receive' && row.branch === 0 ||
-    filter.value === 'change' && row.branch === 1;
+    filter.value === 'change' && row.branch === 1);
   const matches = addresses.filter(row => matchFilter(row) &&
-    (!query || row.address.includes(query) || pathName(row).toLowerCase().includes(query)));
+    (!query || row.address.includes(query) || pathName(row).toLowerCase().includes(query) ||
+      policyName(row).toLowerCase().includes(query)));
   const scroll = rowsView.scrollTop;
   const focused = rowsView.contains(document.activeElement) ? document.activeElement?.dataset.address : undefined;
   byId('canopy-watch-count').textContent = number.format(addresses.length);
@@ -299,9 +309,11 @@ function paintAddresses() {
     const button = control('', () => selectAddress(row, true), 'canopy-address-row');
     button.dataset.address = row.address;
     button.setAttribute('aria-pressed', String(row.address === selected));
-    button.setAttribute('aria-label', pathName(row) + ' ' + row.address);
+    button.setAttribute('aria-label', [policyName(row), pathName(row), row.address].filter(Boolean).join(' '));
     const path = node('span', '', 'canopy-row-path');
-    path.append(node('strong', pathName(row)), node('span', row.current ? 'Current' : phaseNames[row.phase] ?? (row.used ? 'Used' : 'Lookahead')));
+    path.append(node('strong', pathName(row)));
+    if (policyName(row)) path.append(node('span', policyName(row), 'canopy-row-policy'));
+    path.append(node('span', row.current ? 'Current' : phaseNames[row.phase] ?? (row.used ? 'Used' : 'Lookahead')));
     const amounts = node('span', '', 'canopy-row-amounts');
     if (row.confirmed) amounts.append(node('span', sats(row.confirmed)));
     if (row.pending) amounts.append(node('span', signedNumber.format(row.pending) + ' pending', 'canopy-incoming'));
@@ -316,12 +328,22 @@ function paintAddresses() {
   focusTarget?.focus({ preventScroll: true });
 }
 
+function paintPolicyFilter() {
+  const selectedPolicy = policyFilter.value;
+  const values = [...new Set(addresses.map(row => row.policy).filter(Boolean))];
+  policyFilter.replaceChildren(new Option('All policies', 'all'),
+    ...values.map(policy => new Option(wallet.policyLabel(policy), policy)));
+  policyFilter.value = values.includes(selectedPolicy) ? selectedPolicy : 'all';
+}
+
 export function renderShowcase(snapshot) {
   if (snapshotId && snapshotId !== snapshot.id) clearShowcase();
   snapshotId = snapshot.id;
   section.hidden = false;
-  addresses = (snapshot.watched ?? []).slice().sort((a, b) => a.branch - b.branch || a.index - b.index);
-  const key = JSON.stringify(addresses.map(row => [row.address, row.phase, row.current, row.used, row.confirmed, row.pending]));
+  addresses = (snapshot.watched ?? []).slice().sort((a, b) => a.branch - b.branch || a.index - b.index ||
+    (a.policy ?? '').localeCompare(b.policy ?? ''));
+  paintPolicyFilter();
+  const key = JSON.stringify(addresses.map(row => [row.address, row.policy, row.phase, row.current, row.used, row.confirmed, row.pending]));
   if (key !== addressSignature) {
     paintAddresses();
     addressSignature = key;
@@ -349,6 +371,10 @@ export function clearShowcase() {
   section.hidden = true;
   search.value = '';
   filter.value = 'all';
+  if (policyFilter) {
+    policyFilter.value = 'all';
+    policyFilter.replaceChildren(new Option('All policies', 'all'));
+  }
   treeView.replaceChildren();
   rowsView.replaceChildren();
   if (inspector.open) inspector.close();
@@ -611,6 +637,7 @@ function showFind() {
 
 search.addEventListener('input', paintAddresses);
 filter.addEventListener('change', paintAddresses);
+policyFilter.addEventListener('change', paintAddresses);
 byId('canopy-find-tx').addEventListener('click', showFind);
 byId('canopy-inspector-close').addEventListener('click', () => inspector.close());
 inspector.addEventListener('close', () => {

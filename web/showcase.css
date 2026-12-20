@@ -87,6 +87,17 @@
   font-size: 12px;
   font-weight: 650;
 }
+.canopy-policy-chip {
+  justify-self: start;
+  width: max-content;
+  padding: 3px 8px;
+  border: 1px solid #74a68e;
+  border-radius: 999px;
+  background: #1b4b3e;
+  color: var(--lab-mint);
+  font-size: 11px;
+  font-weight: 650;
+}
 .canopy-copy {
   align-self: start;
   border: 1px solid currentColor;
@@ -352,10 +363,11 @@
 }
 .canopy-watch-controls {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   gap: 5px;
   margin-block: 10px;
 }
+.canopy-watch-controls input { grid-column: 1 / -1; }
 .canopy-watch-controls input,
 .canopy-watch-controls select { min-height: 34px; font-size: 11px; padding: 4px 5px; }
 .canopy-sr-only {
@@ -395,6 +407,7 @@
 .canopy-row-path,
 .canopy-row-amounts { display: flex; justify-content: space-between; gap: 5px; align-items: center; flex-wrap: wrap; }
 .canopy-row-path > span { color: #476958; }
+.canopy-row-path > .canopy-row-policy { color: #1f6952; font-weight: 650; }
 .canopy-row-amounts:empty { display: none; }
 .canopy-incoming { color: #63521f; }
 .canopy-state { font-size: 14px; padding: 12px 0; margin: 0; }

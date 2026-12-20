@@ -101,8 +101,8 @@ export function createDerivationPool({ words, id, profile, invoke, signal, getAs
       if (!lane.ready) starting++;
       else if (!lane.job && cold.length) {
         lane.job = cold.shift();
-        const { branch, start, count } = lane.job.request;
-        post(lane, { op: "addresses", branch, start, count }, DERIVATION_TIMEOUT);
+        const { branch, start, count, policy } = lane.job.request;
+        post(lane, { op: "addresses", branch, start, count, ...(policy ? { policy } : {}) }, DERIVATION_TIMEOUT);
       }
     }
     const asset = capacity && cold.length > starting ? getAsset() : undefined;

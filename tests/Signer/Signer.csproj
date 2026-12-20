@@ -13,6 +13,7 @@
     <EmbeddedResource Include="recovery-v4.json" LogicalName="Canopy.Recovery.v4.json" />
     <Compile Include="../../Wallet.Wasm/WalletApi.cs" />
     <Compile Include="../../Wallet.Wasm/SignetKeys.cs" />
+    <Compile Include="../../Wallet.Wasm/WalletPolicies.cs" />
     <Compile Include="../../Wallet.Wasm/WalletInspection.cs" />
     <ProjectReference Include="$(NBitcoinSource)/NBitcoin/NBitcoin.csproj" />
   </ItemGroup>

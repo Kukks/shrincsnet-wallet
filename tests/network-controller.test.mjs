@@ -194,6 +194,8 @@ test("create, sync, quote, verify prevouts, publish explicitly, lock and recover
   assert.equal(await controller.backup(), words);
   assert.equal((await controller.sync()).address, address(0, 2));
   values.set("shrincsnet-wallet/cursors/v1/" + id, "[479,479]");
+  await controller.lock();
+  await controller.unlock("public example");
   const usualScan = globalThis.walletTest.scanAddress;
   let branch0Scans = 0;
   globalThis.walletTest.scanAddress = async target => {
@@ -525,17 +527,18 @@ test("v4 manual coin control preserves exact inputs and rejects stale or unappro
   try {
     const opened = await controller.create();
     assert.equal(opened.profile, "v4");
+    assert.equal(opened.policy, "v4");
     assert.equal(opened.id, hashstoneId);
     const snapshot = await controller.sync();
     assert.equal(snapshot.profile, "v4");
     assert.equal(snapshot.freshWallet, true);
     assert.deepEqual(snapshot.coins, [
-      { ...first, address: address(0, 0), branch: 0, index: 0 },
-      { ...other, address: address(0, 0), branch: 0, index: 0 },
-      { ...second, confirmed: false, address: address(0, 1), branch: 0, index: 1 }
+      { ...first, address: address(0, 0), branch: 0, index: 0, policy: "v4" },
+      { ...other, address: address(0, 0), branch: 0, index: 0, policy: "v4" },
+      { ...second, confirmed: false, address: address(0, 1), branch: 0, index: 1, policy: "v4" }
     ]);
     assert.equal(snapshot.reservedConfirmed + snapshot.reservedUnconfirmed, 0);
-    await assert.rejects(controller.quote({ ...payment, mode: "shrincs", selectedOutpoints }), /supported by this wallet profile/);
+    await assert.rejects(controller.quote({ ...payment, mode: "shrincs", selectedOutpoints }), /supported by this wallet/);
     await assert.rejects(controller.quote({ ...payment, selectedOutpoints: [] }), /between 1 and 50 coins/);
     await assert.rejects(controller.quote({ ...payment, selectedOutpoints: [selectedOutpoints[0], selectedOutpoints[0]] }), /duplicate/);
     await assert.rejects(controller.quote({ ...payment, selectedOutpoints: [funding + ":4294967295"] }), /invalid/);
@@ -564,6 +567,143 @@ test("v4 manual coin control preserves exact inputs and rejects stale or unappro
     assert.equal(requests.at(-1).mode, "hybrid");
   } finally {
     await controller.lock();
+  }
+});
+
+test("policy rotation keeps separate HD branches and restores all policies without hints", async () => {
+  const values = new Map();
+  const policyIds = ["v4", "v5", "v6", "v7"];
+  const policies = policyIds.map(id => ({
+    id, name: "Canopy " + id, title: id, preferredMode: id === "v7" ? "schnorr-shrincs" : "p521-shrincs",
+    modes: id === "v4" ? ["schnorr", "p521-shrincs", "hybrid"] : id === "v7" ? ["schnorr-shrincs", "hybrid"] : ["p521-shrincs", "hybrid"],
+    leaves: []
+  }));
+  const address = (policy, branch, index) => "tb1z-" + policy + "-" + branch + "-" + index;
+  const coinV4 = { txid: "aa".repeat(32), vout: 0, value: 10_000, confirmed: true };
+  const coinV5 = { txid: "bb".repeat(32), vout: 0, value: 20_000, confirmed: true };
+  const empty = { used: false, confirmed: 0, pending: 0, utxos: [], history: [] };
+  const requests = [];
+  let activePolicy = "v4";
+  let blockWrites = false;
+  const storage = {
+    get length() { return values.size; },
+    key: index => [...values.keys()][index],
+    getItem: key => values.get(key) ?? null,
+    setItem: (key, value) => {
+      if (blockWrites) throw new DOMException("Storage unavailable", "SecurityError");
+      values.set(key, value);
+    },
+    removeItem: key => values.delete(key)
+  };
+  const policyReply = () => ({ ok: true, id: hashstoneId, profile: "v4", policy: activePolicy,
+    registry: true, policies: policies.map(policy => ({ ...policy, active: policy.id === activePolicy })) });
+  const quote = {
+    amount: 15_000, fee: 200, change: 14_800, total: 30_000, vsize: 200, inputs: 2,
+    selected: [{ txid: coinV4.txid, vout: 0 }, { txid: coinV5.txid, vout: 0 }],
+    changePolicy: "v5",
+    inputSpending: [
+      { txid: coinV4.txid, vout: 0, policy: "v4", mode: "p521-shrincs" },
+      { txid: coinV5.txid, vout: 0, policy: "v5", mode: "p521-shrincs" }
+    ]
+  };
+  function scan(target) {
+    if (target === address("v4", 0, 0)) return {
+      ...empty, used: true, confirmed: 10_000,
+      utxos: [coinV4], history: [{ txid: coinV4.txid, delta: 10_000, confirmed: true, time: 160 }]
+    };
+    if (target === address("v5", 0, 0)) return {
+      ...empty, used: true, confirmed: 20_000,
+      utxos: [coinV5], history: [{ txid: coinV5.txid, delta: 20_000, confirmed: true, time: 161 }]
+    };
+    return empty;
+  }
+  globalThis.walletTest = {
+    exists: () => false,
+    faucetUrl: () => "https://example.test/",
+    async invoke(req) {
+      requests.push(req);
+      if (req.op === "create") {
+        activePolicy = "v4";
+        return { words, id: hashstoneId, ...policyReply() };
+      }
+      if (req.op === "restore") {
+        activePolicy = req.policy ?? "v4";
+        return policyReply();
+      }
+      if (req.op === "lock") {
+        activePolicy = undefined;
+        return { ok: true };
+      }
+      if (req.op === "rotatePolicy") {
+        activePolicy = req.policy;
+        return policyReply();
+      }
+      if (req.op === "addresses") {
+        return {
+          ok: true,
+          addresses: Array.from({ length: req.count }, (_, i) => address(req.policy, req.branch, req.start + i))
+        };
+      }
+      if (req.op === "quote") {
+        assert.equal(req.changePolicy, "v5");
+        assert.deepEqual(req.coins.map(coin => coin.policy), ["v4", "v5"]);
+        return quote;
+      }
+      if (req.op === "sign") {
+        assert.equal(req.changePolicy, "v5");
+        assert.deepEqual(req.coins.map(coin => coin.policy), ["v4", "v5"]);
+        return { ...quote, ok: true, hex, txid, psbt };
+      }
+      throw new Error("Unexpected engine action " + req.op);
+    },
+    networkStatus: async () => ({ height: 1850 }),
+    getRawTx: async () => hex,
+    openWalletScanner: async () => ({
+      live: true, height: 1850, connection: 1, refresh: async () => {},
+      async scan(targets) { return targets.map(scan); }
+    })
+  };
+  try {
+    globalThis.localStorage = storage;
+    const created = await controller.create();
+    assert.equal(created.policy, "v4");
+    blockWrites = true;
+    await assert.rejects(controller.rotatePolicy("v5"), /Policy rotation was not saved/);
+    assert.equal(controller.activePolicy(), "v4");
+    blockWrites = false;
+    await controller.rotatePolicy("v5");
+    assert.equal(controller.activePolicy(), "v5");
+    const snapshot = await controller.sync();
+    assert.equal(snapshot.address, address("v5", 0, 1));
+    assert.deepEqual(snapshot.coins.map(coin => [coin.txid, coin.policy]).sort(),
+      [[coinV4.txid, "v4"], [coinV5.txid, "v5"]]);
+    assert.deepEqual(snapshot.cursors, { v4: [1, 0], v5: [1, 0] });
+    assert.equal(await controller.nextAddress(), address("v5", 0, 2));
+
+    const selectedOutpoints = [coinV4.txid + ":0", coinV5.txid + ":0"];
+    const reviewed = await controller.quote({
+      address: "tb1z-recipient", amount: 15_000, rate: 1, mode: "hybrid", selectedOutpoints
+    });
+    assert.equal(reviewed.changePolicy, "v5");
+    await controller.sign();
+    const hints = JSON.parse(values.get("shrincsnet-wallet/registry/v1/" + hashstoneId));
+    assert.equal(hints.policy, "v5");
+    assert.deepEqual(hints.cursors.v4, [1, 0]);
+    assert.deepEqual(hints.cursors.v5, [2, 1]);
+
+    await controller.lock();
+    values.clear();
+    activePolicy = "v4";
+    const restored = await controller.restore(words, "v4");
+    assert.equal(restored.id, hashstoneId);
+    assert.equal(restored.policy, "v4");
+    const recovered = await controller.sync();
+    assert.deepEqual([...new Set(recovered.watched.map(row => row.policy))].sort(), policyIds);
+    assert.deepEqual(recovered.coins.map(coin => coin.policy).sort(), ["v4", "v5"]);
+    assert.deepEqual([...new Set(requests.filter(req => req.op === "addresses").map(req => req.policy))].sort(), policyIds);
+    assert.equal(recovered.address, address("v4", 0, 1));
+  } finally {
+    await controller.lock().catch(() => {});
   }
 });
 

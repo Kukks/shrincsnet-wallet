@@ -117,7 +117,7 @@ test("persisted snapshots encrypt only dashboard fields and allow authenticated 
   }
   const [cachedAt, stored] = JSON.parse(plaintext);
   assert.ok(cachedAt >= before && cachedAt <= Date.now());
-  assert.deepEqual(stored.coins, [{ txid, vout: 0, value: 900, confirmed: true, address, branch: 0, index: 1 }]);
+  assert.deepEqual(stored.coins, [{ txid, vout: 0, value: 900, confirmed: true, address, branch: 0, index: 1, policy: "v2" }]);
   assert.deepEqual(stored.activity, [{ txid, delta: 900, time: 160, confirmed: true, outgoing: false }]);
   assert.deepEqual(stored.watched[0].utxos, [{ txid, vout: 0, value: 900, confirmed: true }]);
   assert.deepEqual(stored.watched[0].history, [{ txid, delta: 900, time: 160, confirmed: true }]);
@@ -136,6 +136,24 @@ test("persisted snapshots encrypt only dashboard fields and allow authenticated 
   assert.notDeepEqual(Buffer.from(entries.get(name), "base64").subarray(0, 12),
     Buffer.from(first, "base64").subarray(0, 12));
   assert.equal((await reopened.read(id)).spendable, 950);
+});
+
+test("policy snapshots retain per-policy cursors and watched-address policies", async () => {
+  const cache = createSnapshotCache(words, "v4", record);
+  const value = snapshot(1_000, "v4", id);
+  value.policy = "v5";
+  value.cursors = { v4: [1, 0], v5: [2, 1], invalid: [9, 9] };
+  value.coins = [{ ...value.coins[0], policy: "v4" }];
+  value.watched = [
+    { ...value.watched[0], policy: "v4" },
+    { ...value.watched[1], policy: "v5" }
+  ];
+  await cache.write(value);
+  const preview = await cache.read();
+  assert.equal(preview.policy, "v5");
+  assert.deepEqual(preview.cursors, { v4: [1, 0], v5: [2, 1] });
+  assert.deepEqual(preview.coins.map(coin => coin.policy), ["v4"]);
+  assert.deepEqual(preview.watched.map(row => row.policy), ["v4", "v5"]);
 });
 
 test("moved, altered and malformed ciphertext are cache misses", async () => {

@@ -77,7 +77,9 @@ function fundingTransaction(outputs) {
     const raw = Buffer.concat([input, Buffer.from([outputs.length]), ...outputBytes, Buffer.alloc(4)]);
     const hash = data => createHash("sha256").update(data).digest();
     const txid = hash(hash(raw)).reverse().toString("hex");
-    return outputs.map(({ branch, index }, vout) => ({ txid, vout, value, branch, index, raw: raw.toString("hex") }));
+    return outputs.map(({ branch, index, policy }, vout) => ({
+        txid, vout, value, branch, index, raw: raw.toString("hex"), ...(policy ? { policy } : {})
+    }));
 }
 
 await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
@@ -181,7 +183,7 @@ try {
         assert.equal(input.witness[1], samples[input.vout].shrincsScript);
     }
     assert.equal((await invoke({ op: "importPsbt", ...payment, psbt: signed.psbt })).hex, signed.hex);
-    await assert.rejects(invoke({ op: "quote", ...payment, mode: "hybrid" }), /select schnorr or shrincs/i);
+    await assert.rejects(invoke({ op: "quote", ...payment, mode: "hybrid" }), /supported by this wallet/i);
     assert.equal((await invoke({ op: "restore", words, profile: "v2" })).id, modern.id);
 
     const hybrid = await invoke({ op: "restore", words, profile: "v3" });
@@ -200,7 +202,7 @@ try {
     const hybridSamples = [v3.outputs[0], v3.outputs.find(output => output.branch === 1 && output.index === 0)];
     const hybridPayment = { address: expectedAddress, amount: 150_000, rate: 2, mode: "hybrid",
         changeIndex: 1, coins: fundingTransaction(hybridSamples) };
-    await assert.rejects(invoke({ op: "quote", ...hybridPayment, mode: "shrincs" }), /select schnorr or schnorr \+ shrincs/i);
+    await assert.rejects(invoke({ op: "quote", ...hybridPayment, mode: "shrincs" }), /supported by this wallet/i);
     const hybridQuote = await invoke({ op: "quote", ...hybridPayment });
     const hybridUnsigned = await invoke({ op: "exportPsbt", ...hybridPayment });
     assert.match(hybridUnsigned.psbt, /^cHNidP/);
@@ -241,7 +243,7 @@ try {
     const hashstonePayment = { address: expectedAddress, amount: 150_000, rate: 2, mode: "hybrid",
         changeIndex: 1, coins: fundingTransaction(hashstoneSamples) };
     await assert.rejects(invoke({ op: "quote", ...hashstonePayment, mode: "shrincs" }),
-        /select schnorr or p-521 \+ shrincs/i);
+        /supported by this wallet/i);
     const hashstoneQuote = await invoke({ op: "quote", ...hashstonePayment });
     const hashstoneUnsigned = await invoke({ op: "exportPsbt", ...hashstonePayment });
     assert.match(hashstoneUnsigned.psbt, /^cHNidP/);
@@ -267,8 +269,50 @@ try {
     }
     assert.ok(hashstoneSchnorr.fee < hashstoneSigned.fee);
     assert.equal((await invoke({ op: "restore", words, profile: "v4" })).id, hashstone.id);
+
+    const policyTrees = {};
+    for (const policy of ["v4", "v5", "v6", "v7"]) {
+        const tree = await invoke({ op: "tree", branch: 0, index: 10, policy });
+        policyTrees[policy] = tree;
+        assert.equal(tree.policy, policy);
+        assert.equal(tree.derivation.profile, `Canopy ${policy}`);
+    }
+    assert.deepEqual(policyTrees.v4.leaves.map(leaf => leaf.name), ["Schnorr", "P-521 + SHRINCS"]);
+    assert.deepEqual(policyTrees.v5.leaves.map(leaf => leaf.name), ["P-521 + SHRINCS"]);
+    assert.deepEqual(policyTrees.v6.leaves.map(leaf => leaf.name), ["Schnorr + SHRINCS", "P-521 + SHRINCS"]);
+    assert.deepEqual(policyTrees.v7.leaves.map(leaf => leaf.name), ["Schnorr + SHRINCS"]);
+    assert.equal(new Set(Object.values(policyTrees).map(tree => tree.address)).size, 4);
+
+    const rotated = await invoke({ op: "rotatePolicy", policy: "v6" });
+    assert.equal(rotated.id, hashstone.id);
+    assert.equal(rotated.profile, "v4");
+    assert.equal(rotated.policy, "v6");
+    assert.equal(rotated.registry, true);
+    const mixedCoins = fundingTransaction(["v4", "v5", "v6", "v7"].map(policy => ({
+        address: policyTrees[policy].address, branch: 0, index: 10, policy
+    })));
+    const mixedPayment = {
+        address: expectedAddress, amount: 150_000, rate: 2, mode: "hybrid",
+        exactInputs: true, changePolicy: "v6", changeIndex: 1, coins: mixedCoins
+    };
+    const mixedQuote = await invoke({ op: "quote", ...mixedPayment });
+    assert.deepEqual(mixedQuote.inputSpending.map(item => item.mode),
+        ["p521-shrincs", "p521-shrincs", "p521-shrincs", "schnorr-shrincs"]);
+    assert.equal(mixedQuote.changePolicy, "v6");
+    const mixedSigned = await invoke({ op: "sign", ...mixedPayment });
+    assert.equal(mixedSigned.inputs, 4);
+    const mixedTx = await invoke({ op: "inspect", hex: mixedSigned.hex, prevoutScripts: mixedSigned.prevoutScripts });
+    assert.deepEqual(mixedTx.inputDetails.map(input => input.leaf.name),
+        ["P-521 + SHRINCS", "P-521 + SHRINCS", "P-521 + SHRINCS", "Schnorr + SHRINCS"]);
+    for (const [index, input] of mixedTx.inputDetails.entries()) {
+        const expectedSizes = index === 3 ? [5777, 64, 84, 1] : index === 1 ? [5777, 132, 118, 1] : [5777, 132, 118, 33];
+        assert.deepEqual(input.witness.map(item => item.length / 2), expectedSizes);
+    }
+    const v6Change = await invoke({ op: "tree", branch: 1, index: 1, policy: "v6" });
+    assert.equal(mixedTx.outputs[1].address, v6Change.address);
+
     assert.equal((await invoke({ op: "restore", words })).id, expectedId);
-    console.log("Chromium WASM primitives, v1/v2/v3/v4 recovery, and multi-input SHRINCS and hybrid signing passed.");
+    console.log("Chromium WASM primitives, v1-v7 policies, mixed-policy signing, and multi-input SHRINCS and hybrid paths passed.");
 } finally {
     clearTimeout(deadline);
     await browser?.close();

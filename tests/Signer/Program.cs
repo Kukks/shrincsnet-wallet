@@ -222,13 +222,14 @@ Console.WriteLine("Passed derivation, quotes, verified multi-input signing in bo
 var perAddress = VerifyPerAddressWallet(Words, id, address, a);
 var hybrid = VerifyHybridWallet(Words, id, address, a);
 var hashstone = VerifyHashstoneWallet(Words, id, address, a);
+var registry = VerifyRegistryWallet(Words, address, a);
 if (args.Length != 0)
 {
     Require(Ok(Call(new { op = "restore", words = Words, profile = "v1" })), "Restore v1 for the independent vectors.");
     File.WriteAllText(args.Single(), JsonSerializer.Serialize(new
     {
         words = Words, id, firstReceive = Addresses(0, 0, 1)[0], receive, change, address, coins = new[] { a, b, c },
-        vectors, perAddress, hybrid, hashstone
+        vectors, perAddress, hybrid, hashstone, registry
     }));
 }
 
@@ -840,6 +841,223 @@ static object VerifyHashstoneWallet(string words, string legacyId, string addres
         Enumerable.Range(0, script.PushCount).Select(index => script.GetUnsafePush(index).ToArray()).ToArray();
 }
 
+static object VerifyRegistryWallet(string words, string address, Funding legacyCoin)
+{
+    var restored = Call(new { op = "restore", words, profile = "v4" });
+    string id = restored.GetProperty("id").GetString()!;
+    Require(restored.GetProperty("registry").GetBoolean() && restored.GetProperty("policy").GetString() == "v4",
+        "Canopy v4 opens the policy-registry wallet.");
+    var policies = restored.GetProperty("policies").EnumerateArray().ToArray();
+    Require(policies.Select(policy => policy.GetProperty("id").GetString()).SequenceEqual(["v4", "v5", "v6", "v7"]) &&
+        policies.Single(policy => policy.GetProperty("active").GetBoolean()).GetProperty("id").GetString() == "v4",
+        "The registry exposes v4-v7 with v4 active by default.");
+
+    string Address(string policy, uint branch, uint index) => Call(new
+    {
+        op = "addresses", policy, branch, start = index, count = 1
+    }).GetProperty("addresses")[0].GetString()!;
+
+    var addresses = new Dictionary<string, string>();
+    var leafKeys = new HashSet<string>();
+    foreach (var policy in policies)
+    {
+        string policyId = policy.GetProperty("id").GetString()!;
+        var rotated = Call(new { op = "rotatePolicy", policy = policyId });
+        Require(Ok(rotated) && rotated.GetProperty("id").GetString() == id &&
+            rotated.GetProperty("profile").GetString() == "v4" && rotated.GetProperty("policy").GetString() == policyId &&
+            rotated.GetProperty("policies").EnumerateArray().Single(item => item.GetProperty("active").GetBoolean())
+                .GetProperty("id").GetString() == policyId,
+            "Rotating policy keeps the same wallet identity and changes only the active policy.");
+        addresses[policyId] = Address(policyId, 0, 10);
+        var tree = Call(new { op = "tree", branch = 0, index = 10, policy = policyId });
+        Require(tree.GetProperty("policy").GetString() == policyId, "Tree inspection reports the address policy.");
+        var leaves = tree.GetProperty("leaves").EnumerateArray().ToArray();
+        var derivation = tree.GetProperty("derivation");
+        Require(derivation.GetProperty("profile").GetString() == $"Canopy {policyId}", "Derivation metadata follows the policy.");
+        foreach (var leaf in leaves)
+        {
+            string script = leaf.GetProperty("script").GetString()!;
+            Require(leafKeys.Add(script), "Every policy and slot has distinct leaf material.");
+            Require(Convert.FromHexString(leaf.GetProperty("control").GetString()!).Length is 1 or 33,
+                "Single-leaf and two-leaf P2MR trees use the expected proof lengths.");
+        }
+        Require(tree.GetProperty("root").GetString() is { Length: 64 }, "The P2MR root is 32 bytes.");
+        if (policyId == "v5")
+        {
+            Require(leaves.Length == 1 && leaves[0].GetProperty("name").GetString() == "P-521 + SHRINCS" &&
+                Convert.FromHexString(leaves[0].GetProperty("control").GetString()!).Length == 1 &&
+                tree.GetProperty("root").GetString() == leaves[0].GetProperty("hash").GetString() &&
+                !derivation.TryGetProperty("schnorrPath", out _) && derivation.TryGetProperty("p521Path", out _),
+                "Canopy v5 is a single P-521 + SHRINCS leaf with no secp256k1 path.");
+        }
+        if (policyId == "v7")
+        {
+            Require(leaves.Length == 1 && leaves[0].GetProperty("name").GetString() == "Schnorr + SHRINCS" &&
+                Convert.FromHexString(leaves[0].GetProperty("control").GetString()!).Length == 1 &&
+                tree.GetProperty("root").GetString() == leaves[0].GetProperty("hash").GetString() &&
+                !derivation.TryGetProperty("p521Path", out _) && derivation.TryGetProperty("schnorrPath", out _),
+                "Canopy v7 is a single Schnorr + SHRINCS leaf with no NIST curve path.");
+        }
+        if (policyId == "v6")
+        {
+            Require(leaves.Length == 2 &&
+                leaves.Select(leaf => leaf.GetProperty("name").GetString()).OrderBy(name => name)
+                    .SequenceEqual(new[] { "P-521 + SHRINCS", "Schnorr + SHRINCS" }) &&
+                leaves.All(leaf => Convert.FromHexString(leaf.GetProperty("control").GetString()!).Length == 33) &&
+                derivation.TryGetProperty("schnorrPath", out _) && derivation.TryGetProperty("p521Path", out _),
+                "Canopy v6 commits to Schnorr + SHRINCS and P-521 + SHRINCS with no ECC-only or SHRINCS-only leaf.");
+        }
+        var descriptorReply = Call(new
+        {
+            op = "watch",
+            addresses = new[] { new { branch = 0, index = 10, policy = policyId } }
+        });
+        var descriptor = descriptorReply.GetProperty("descriptors")[0].GetProperty("descriptor").GetString()!;
+        Require(HashcoverDescriptor.Parse(descriptor, Bitcoin.Instance.Shrincsnet).Derive().GetAddress(Bitcoin.Instance.Shrincsnet).ToString() ==
+            addresses[policyId], "Policy-specific watch descriptors reconstruct the same address.");
+    }
+    Require(addresses.Values.Distinct().Count() == 4, "Each policy has an independent HD receive branch.");
+
+    Require(!Ok(Call(new { op = "rotatePolicy", policy = "v1" })), "The registry rejects legacy-only policies.");
+    Require(!Ok(Call(new { op = "restore", words, profile = "v2", policy = "v5" })),
+        "Legacy wallets reject registry-only policy selection.");
+
+    var funding = Bitcoin.Instance.Shrincsnet.CreateTransaction();
+    funding.Inputs.Add(new OutPoint(uint256.One, 55));
+    funding.Outputs.Add(Money.Satoshis(55_000), WalletApi.Destination(Address("v4", 0, 10)));
+    funding.Outputs.Add(Money.Satoshis(45_000), WalletApi.Destination(Address("v5", 0, 10)));
+    funding.Outputs.Add(Money.Satoshis(55_000), WalletApi.Destination(Address("v6", 0, 10)));
+    funding.Outputs.Add(Money.Satoshis(55_000), WalletApi.Destination(Address("v7", 0, 10)));
+    string fundingId = funding.GetHash().ToString();
+    string raw = funding.ToHex();
+    Funding[] coins =
+    [
+        new(fundingId, 0, 55_000, 0, 10, raw, "v4"),
+        new(fundingId, 1, 45_000, 0, 10, raw, "v5"),
+        new(fundingId, 2, 55_000, 0, 10, raw, "v6"),
+        new(fundingId, 3, 55_000, 0, 10, raw, "v7")
+    ];
+
+    Require(Ok(Call(new { op = "rotatePolicy", policy = "v6" })), "Rotate to the dual-hybrid vault.");
+    var mixedDraft = Payment("quote", address, 150_000, "hybrid", coins.Select(coin => coin with { raw = null }).ToArray(),
+        exactInputs: true, changePolicy: "v6");
+    Require(Ok(mixedDraft) && mixedDraft.GetProperty("inputs").GetInt32() == 4 &&
+        mixedDraft.GetProperty("changePolicy").GetString() == "v6" &&
+        mixedDraft.GetProperty("inputSpending").EnumerateArray().All(item =>
+            item.GetProperty("mode").GetString() == (item.GetProperty("policy").GetString() == "v7" ? "schnorr-shrincs" : "p521-shrincs")),
+        "Hybrid spend mode maps each input to its policy's hybrid leaf and keeps change on the active policy.");
+    var mixedSigned = Payment("sign", address, 150_000, "hybrid", coins, exactInputs: true, changePolicy: "v6");
+    Require(Ok(mixedSigned), "Sign a transaction mixing old and new policies.");
+    var mixedTx = Transaction.Parse(mixedSigned.GetProperty("hex").GetString()!, Bitcoin.Instance.Shrincsnet);
+    var mixedPrevouts = mixedTx.Inputs.Select(input => funding.Outputs[input.PrevOut.N]).ToArray();
+    Require(VerifyInputs(mixedTx, mixedPrevouts, WalletApi.HashstoneValidationFlags) &&
+        mixedTx.Outputs[1].ScriptPubKey == WalletApi.Destination(Address("v6", 1, 1)),
+        "Mixed-policy spend validates and sends change to the active policy.");
+    Require(Ok(Payment("importPsbt", address, 150_000, "hybrid", coins,
+        mixedSigned.GetProperty("psbt").GetString(), exactInputs: true, changePolicy: "v6")),
+        "Import the finalized mixed-policy PSBT.");
+    string[] mixedPrevoutScripts = mixedPrevouts.Select(prevout => prevout.ScriptPubKey.ToHex()).ToArray();
+    var inspected = Call(new { op = "inspect", hex = mixedTx.ToHex(), prevoutScripts = mixedPrevoutScripts });
+    Require(inspected.GetProperty("inputDetails").EnumerateArray().All(input =>
+        input.GetProperty("path").GetString() == "p2mr-script" &&
+        input.GetProperty("leaf").GetProperty("name").GetString() is "P-521 + SHRINCS" or "Schnorr + SHRINCS" &&
+        input.GetProperty("witnessRoles")[0].GetString() == "SHRINCS signature"),
+        "Witness inspection identifies both hybrid families.");
+
+    var p521Quote = Payment("quote", address, 120_000, "p521-shrincs", coins[..3], changePolicy: "v6");
+    Require(Ok(p521Quote) && p521Quote.GetProperty("inputSpending").EnumerateArray()
+        .All(item => item.GetProperty("mode").GetString() == "p521-shrincs"),
+        "Explicit P-521 + SHRINCS mode selects only that path.");
+    var noNistQuote = Payment("quote", address, 80_000, "schnorr-shrincs", coins[2..], changePolicy: "v6");
+    Require(Ok(noNistQuote) && noNistQuote.GetProperty("inputSpending").EnumerateArray()
+        .All(item => item.GetProperty("mode").GetString() == "schnorr-shrincs"),
+        "Explicit Schnorr + SHRINCS mode selects only that path.");
+    Require(Ok(Payment("quote", address, 20_000, "schnorr", [coins[0]], changePolicy: "v4")) &&
+        !Ok(Payment("quote", address, 20_000, "schnorr", [coins[1]], changePolicy: "v5")) &&
+        !Ok(Payment("quote", address, 20_000, "p521-shrincs", [coins[3]], changePolicy: "v7")) &&
+        !Ok(Payment("quote", address, 20_000, "shrincs", [coins[1]], changePolicy: "v5")),
+        "Each policy rejects unavailable spend paths.");
+    Require(Ok(Payment("quote", address, 0, "hybrid", coins.Select(coin => coin with { raw = null }).ToArray(), changePolicy: "v6")) &&
+        !Ok(Payment("quote", address, 0, "schnorr", coins.Select(coin => coin with { raw = null }).ToArray(), changePolicy: "v4")),
+        "Send maximum uses every compatible policy and rejects silent exclusion.");
+
+    var v5Signed = Payment("sign", address, 25_000, "p521-shrincs", [coins[1]], changePolicy: "v5");
+    Require(Ok(v5Signed), "Sign a Canopy v5 single-leaf spend.");
+    var v5Tx = Transaction.Parse(v5Signed.GetProperty("hex").GetString()!, Bitcoin.Instance.Shrincsnet);
+    Require(v5Tx.Inputs[0].WitScript.PushCount == 4 &&
+        v5Tx.Inputs[0].WitScript.GetUnsafePush(0).Length == ShrincsPublicKey.StatelessSignatureSize &&
+        v5Tx.Inputs[0].WitScript.GetUnsafePush(1).Length == P521PublicKey.SignatureSize &&
+        VerifyInputs(v5Tx, [funding.Outputs[1]], WalletApi.HashstoneValidationFlags) &&
+        v5Tx.Outputs[1].ScriptPubKey == WalletApi.Destination(Address("v5", 1, 1)),
+        "Canopy v5 uses the P-521 + SHRINCS single-leaf witness.");
+
+    var v7Signed = Payment("sign", address, 20_000, "schnorr-shrincs", [coins[3]], changePolicy: "v7");
+    Require(Ok(v7Signed), "Sign a Canopy v7 single-leaf spend.");
+    var v7Tx = Transaction.Parse(v7Signed.GetProperty("hex").GetString()!, Bitcoin.Instance.Shrincsnet);
+    Require(v7Tx.Inputs[0].WitScript.PushCount == 4 &&
+        v7Tx.Inputs[0].WitScript.GetUnsafePush(0).Length == ShrincsPublicKey.StatelessSignatureSize &&
+        v7Tx.Inputs[0].WitScript.GetUnsafePush(1).Length == 64 &&
+        VerifyInputs(v7Tx, [funding.Outputs[3]], WalletApi.LegacyValidationFlags) &&
+        v7Tx.Outputs[1].ScriptPubKey == WalletApi.Destination(Address("v7", 1, 1)),
+        "Canopy v7 uses the Schnorr + SHRINCS single-leaf witness.");
+
+    foreach (string mode in new[] { "schnorr-shrincs", "p521-shrincs" })
+    {
+        var signed = Payment("sign", address, 20_000, mode, [coins[2]], changePolicy: "v6");
+        Require(Ok(signed) && signed.GetProperty("inputSpending")[0].GetProperty("mode").GetString() == mode,
+            $"Canopy v6 can spend through {mode}.");
+        var tx = Transaction.Parse(signed.GetProperty("hex").GetString()!, Bitcoin.Instance.Shrincsnet);
+        Require(VerifyInputs(tx, [funding.Outputs[2]], WalletApi.HashstoneValidationFlags),
+            $"Canopy v6 {mode} validates under Hashstone rules.");
+    }
+
+    Require(Ok(Call(new { op = "rotatePolicy", policy = "v5" })) &&
+        Address("v5", 0, 0) == Call(new { op = "addresses", branch = 0, start = 0, count = 1 })
+            .GetProperty("addresses")[0].GetString(),
+        "After rotation the next receive address uses the new policy.");
+    var nextChange = Payment("sign", address, 25_000, "p521-shrincs", [coins[0]], changePolicy: "v5");
+    Require(Ok(nextChange) && Transaction.Parse(nextChange.GetProperty("hex").GetString()!, Bitcoin.Instance.Shrincsnet)
+        .Outputs[1].ScriptPubKey == WalletApi.Destination(Address("v5", 1, 1)),
+        "The next spend sends change to the newly active policy.");
+
+    var v5Cache = Call(new { op = "addresses", policy = "v5", branch = 0, start = 0, count = 1 });
+    string v5CacheText = v5Cache.GetProperty("cache").GetString()!;
+    Require(Convert.FromBase64String(v5CacheText).Length == ShrincsPublicKey.Size + P521PublicKey.Size + 32,
+        "Canopy v5 caches SHRINCS and P-521 keys independently.");
+    var v7Cache = Call(new { op = "addresses", policy = "v7", branch = 0, start = 0, count = 1 });
+    Require(Convert.FromBase64String(v7Cache.GetProperty("cache").GetString()!).Length == ShrincsPublicKey.Size + 32,
+        "Canopy v7 caches only its SHRINCS key.");
+    var crossPolicy = Call(new { op = "addresses", policy = "v6", branch = 0, start = 0, count = 1, cache = v5CacheText });
+    Require(crossPolicy.GetProperty("addresses")[0].GetString() == Address("v6", 0, 0) &&
+        crossPolicy.GetProperty("cache").GetString() != v5CacheText,
+        "A policy-specific cache cannot import another policy's key material.");
+
+    Require(!Ok(Payment("sign", address, 20_000, "schnorr-shrincs", [legacyCoin with { policy = "v2" }], changePolicy: "v6")),
+        "A registry wallet cannot spend a legacy funding output.");
+    var again = Call(new { op = "restore", words, profile = "v4", policy = "v6" });
+    Require(Ok(again) && again.GetProperty("id").GetString() == id && again.GetProperty("policy").GetString() == "v6" &&
+        Address("v6", 0, 10) == addresses["v6"],
+        "Restoring the same words and policy recovers the same wallet identity and policy addresses.");
+
+    var recoveryV5 = Call(new { op = "restore", words, profile = "v4", policy = "v5" });
+    var recoveryV5Address = Call(new { op = "addresses", policy = "v5", branch = 0, start = 0, count = 1 })
+        .GetProperty("addresses")[0].GetString();
+    Require(Ok(recoveryV5) && recoveryV5Address == Address("v5", 0, 0),
+        "Restoring v5 directly from the same words is deterministic.");
+
+    Console.WriteLine("Canopy policy registry: v4-v7 derivation, single-leaf and dual-hybrid trees, mixed-policy signing, explicit spend paths, rotation change routing, and PSBTs passed.");
+    return new
+    {
+        id, addresses, activeAfterRecovery = "v5", recoveryV5Address,
+        mixedTransaction = mixedTx.ToHex(),
+        mixedPrevouts = mixedPrevouts.Select(prevout => Convert.ToHexStringLower(prevout.ToBytes())).ToArray(),
+        v5Transaction = v5Tx.ToHex(),
+        v5Prevout = Convert.ToHexStringLower(funding.Outputs[1].ToBytes()),
+        v7Transaction = v7Tx.ToHex(),
+        v7Prevout = Convert.ToHexStringLower(funding.Outputs[3].ToBytes())
+    };
+}
+
 static void CheckAddressCache(string words, string profile, string receive, string change)
 {
     var original = Call(new { op = "addresses", branch = 0, start = 0, count = 1 });
@@ -866,7 +1084,8 @@ static void CheckAddressCache(string words, string profile, string receive, stri
 static string[] Addresses(int branch, int start, int count) =>
     Call(new { op = "addresses", branch, start, count }).GetProperty("addresses").EnumerateArray().Select(a => a.GetString()!).ToArray();
 static JsonElement Payment(string op, string address, long amount, string mode, Funding[] coins, string? psbt = null,
-    bool exactInputs = false) => Call(new { op, address, amount, mode, coins, psbt, exactInputs, rate = 2, changeIndex = 1 });
+    bool exactInputs = false, string? changePolicy = null) =>
+    Call(new { op, address, amount, mode, coins, psbt, exactInputs, rate = 2, changeIndex = 1, changePolicy });
 static bool VerifyInputs(Transaction transaction, TxOut[] prevouts,
     ScriptVerify flags = WalletApi.LegacyValidationFlags)
 {
@@ -880,4 +1099,4 @@ static void Require(bool expected, string message)
         throw new InvalidOperationException(message);
 }
 
-internal sealed record Funding(string txid, uint vout, long value, uint branch, uint index, string? raw);
+internal sealed record Funding(string txid, uint vout, long value, uint branch, uint index, string? raw, string? policy = null);
