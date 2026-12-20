@@ -104,12 +104,20 @@ async function request(path, { method = "GET", body, json = false, signal } = {}
   }
 }
 
+async function optionalTripwire() {
+  try {
+    return await request("/v1/p2mr/tripwire", { json: true });
+  } catch {
+    return null;
+  }
+}
+
 async function inspectNetwork() {
   const [genesis, activation, tip, tripwire] = await Promise.all([
     request("/block-height/0"),
     request("/block-height/" + HASHCOVER_HEIGHT),
     request("/blocks/tip/hash").then(hash),
-    request("/v1/p2mr/tripwire", { json: true })
+    optionalTripwire()
   ]);
   if (genesis !== GENESIS || activation !== HASHCOVER_BLOCK) {
     throw new Error("Explorer did not match the pinned SHRINCSnet chain.");
@@ -119,8 +127,9 @@ async function inspectNetwork() {
   if (block?.id !== tip || height < HASHCOVER_HEIGHT) {
     throw new Error("Could not verify an active Hashcover tip on SHRINCSnet.");
   }
-  if (tripwire?.supported !== true || tripwire?.active !== true) invalid("tripwire deployment");
-  return Object.freeze({ height, tip, hashcoverActive: true, tripwire: Object.freeze({
+  if (tripwire !== null && (tripwire?.supported !== true || tripwire?.active !== true))
+    invalid("tripwire deployment");
+  return Object.freeze({ height, tip, hashcoverActive: true, tripwire: tripwire === null ? null : Object.freeze({
     supported: true, active: true, tripped: bool(tripwire.tripped, "tripwire status")
   }) });
 }

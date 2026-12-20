@@ -158,7 +158,8 @@ try {
     if (path === "/api/block-height/1850") return text(headerHash(activation));
     if (path === "/api/blocks/tip/hash") return text(tip);
     if (path === "/api/block/" + tip) return json({ id: tip, height: 2040 });
-    if (path === "/api/v1/p2mr/tripwire") return json({ active: true, supported: true, tripped: false });
+    if (path === "/api/v1/p2mr/tripwire")
+      return route.fulfill({ status: 404, body: "Cannot GET /api/v1/p2mr/tripwire", headers });
     if (path === "/api/address/" + receivingAddress + "/txs") {
       evidence.rows++;
       return json([{ txid, status: { confirmed: !!height, block_time: 1_798_000_000 },

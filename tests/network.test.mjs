@@ -47,6 +47,7 @@ test("validates the custom chain and parses address, fees and raw output data", 
     return new Response(typeof value === "string" ? value : JSON.stringify(value));
   };
   assert.equal((await networkStatus()).hashcoverActive, true);
+  assert.deepEqual((await networkStatus()).tripwire, { supported: true, active: true, tripped: false });
   assert.deepEqual(await scanAddress(address), { confirmed: 9000, pending: -5000, balance: 4000, used: true,
     utxos: [{ txid, vout: 0, address, value: 4000, confirmed: true }],
     history: [{ txid, confirmed: true, time: 123, delta: -1000 },
@@ -93,6 +94,38 @@ test("validates the custom chain and parses address, fees and raw output data", 
     assert.equal(row.history[0].confirmed, true);
   } finally {
     globalThis.WebSocket = originalWebSocket;
+  }
+});
+
+test("network status tolerates an absent P2MR tripwire endpoint", async () => {
+  const handlers = new Map([
+    ["/block-height/0", GENESIS],
+    ["/block-height/1850", HASHCOVER_BLOCK],
+    ["/blocks/tip/hash", tip],
+    ["/block/" + tip, { id: tip, height: HASHCOVER_HEIGHT + 1 }]
+  ]);
+  let tripwireRequests = 0;
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async url => {
+    const path = url.slice(API.length);
+    if (path === "/v1/p2mr/tripwire" && !handlers.has(path)) {
+      tripwireRequests++;
+      return new Response("Cannot GET /api/v1/p2mr/tripwire", { status: 404 });
+    }
+    assert.ok(handlers.has(path), path);
+    const value = handlers.get(path);
+    return new Response(typeof value === "string" ? value : JSON.stringify(value));
+  };
+  try {
+    const status = await networkStatus({ fresh: true });
+    assert.equal(status.hashcoverActive, true);
+    assert.equal(status.height, HASHCOVER_HEIGHT + 1);
+    assert.equal(status.tripwire, null);
+    assert.equal(tripwireRequests, 1);
+    handlers.set("/v1/p2mr/tripwire", { supported: true, active: false, tripped: false });
+    await assert.rejects(networkStatus({ fresh: true }), /tripwire deployment/);
+  } finally {
+    globalThis.fetch = originalFetch;
   }
 });
 
