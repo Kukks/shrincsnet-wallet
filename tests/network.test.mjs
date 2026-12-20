@@ -117,13 +117,17 @@ test("network status tolerates an absent P2MR tripwire endpoint", async () => {
     return new Response(typeof value === "string" ? value : JSON.stringify(value));
   };
   try {
+    handlers.set("/v1/p2mr/tripwire", { supported: true, active: false, tripped: false });
+    await assert.rejects(networkStatus({ fresh: true }), /tripwire deployment/);
+    handlers.delete("/v1/p2mr/tripwire");
     const status = await networkStatus({ fresh: true });
     assert.equal(status.hashcoverActive, true);
     assert.equal(status.height, HASHCOVER_HEIGHT + 1);
     assert.equal(status.tripwire, null);
     assert.equal(tripwireRequests, 1);
-    handlers.set("/v1/p2mr/tripwire", { supported: true, active: false, tripped: false });
-    await assert.rejects(networkStatus({ fresh: true }), /tripwire deployment/);
+    const cached = await networkStatus({ fresh: true });
+    assert.equal(cached.tripwire, null);
+    assert.equal(tripwireRequests, 1);
   } finally {
     globalThis.fetch = originalFetch;
   }

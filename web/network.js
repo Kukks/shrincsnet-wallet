@@ -15,6 +15,7 @@ const POLY = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3];
 let lastStatus;
 let validUntil = 0;
 let checking;
+let tripwireUnavailable = false;
 const addressBurst = 18;
 let addressBudget = addressBurst;
 let lastAddressRequest = Date.now();
@@ -93,9 +94,11 @@ async function request(path, { method = "GET", body, json = false, signal } = {}
   }
   if (response.status === 429) throw new Error("SHRINCSnet is rate limiting this connection. Retry in a few seconds.");
   if (!response.ok) {
-    throw new Error(method === "POST"
+    const error = new Error(method === "POST"
       ? "The explorer did not accept the transaction (HTTP " + response.status + "). Check the transaction ID before retrying."
       : "SHRINCSnet explorer returned HTTP " + response.status + ".");
+    error.status = response.status;
+    throw error;
   }
   try {
     return json ? await response.json() : (await response.text()).trim();
@@ -105,9 +108,11 @@ async function request(path, { method = "GET", body, json = false, signal } = {}
 }
 
 async function optionalTripwire() {
+  if (tripwireUnavailable) return null;
   try {
     return await request("/v1/p2mr/tripwire", { json: true });
-  } catch {
+  } catch (error) {
+    if (error?.status === 404 || error?.status === 410) tripwireUnavailable = true;
     return null;
   }
 }
