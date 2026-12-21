@@ -35,7 +35,7 @@ New wallets use the Canopy v4 policy wallet. It opens a registry of four policie
 | Canopy v6 · Dual-hybrid vault | `(Schnorr + SHRINCS) \| (P-521 + SHRINCS)` |
 | Canopy v7 · No-NIST high assurance | `Schnorr + SHRINCS` |
 
-Every registry leaf contains SHRINCS and requires an ECC signature with it. No policy offers an ECC-only or standalone P-521 leaf. One 12-word English BIP39 mnemonic with an empty BIP39 passphrase derives the keys: Schnorr through BIP32, P-521 through `libp521/v4`, and stateless hardened per-address SHRINCS. The P2MR explorer shows each policy's paths, leaves and proofs under **Key derivation**. [Canopy v4–v7 recovery profile](docs/recovery-v4.md) · [Hashstone](https://hashstone.org/)
+Canopy v4 (Everyday) allows Schnorr alone or P-521 plus SHRINCS. Policies v5–v7 require SHRINCS and an ECC signature on every spending path. No policy allows P-521 alone. One 12-word English BIP39 mnemonic with an empty BIP39 passphrase derives the keys: Schnorr through BIP32, P-521 through `libp521/v4`, and stateless hardened per-address SHRINCS. The P2MR explorer shows each policy's paths, leaves and proofs under **Key derivation**. [Canopy v4–v7 recovery profile](docs/recovery-v4.md) · [Hashstone](https://hashstone.org/)
 
 Hashstone is an experimental draft. Broadcasting a P-521 + SHRINCS path requires a node that supports Hashstone; the currently deployed SHRINCSnet signet uses an earlier P-521 proposal at leaf version `0xc4` with x-only keys and tagged SHA-512, which is distinct from Hashstone's packed66 keys and SHAKE256 inside `0xc0` `OP_CHECKSIG*`. Confirm node support before broadcasting a P-521 spend.
 
