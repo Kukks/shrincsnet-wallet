@@ -6,7 +6,7 @@ Canopy v4 is the default for new test wallets and opens the policy registry, whi
 
 The same words can also open separate [Canopy v1](recovery-v1.md), [Canopy v2](recovery-v2.md), and [Canopy v3](recovery-v3.md) wallets. In Settings, **Open policy wallet (v4)**, **Open legacy v3 wallet**, **Open legacy v2 wallet**, and **Open legacy v1 wallet** switch between recovery profiles. Existing outputs stay at their original addresses.
 
-Hashstone is an experimental draft and the managed P-521 implementation is not constant-time. Every policy contains SHRINCS in every leaf, and every leaf that uses SHRINCS also requires an ECC signature. No registry policy offers an ECC-only or standalone P-521 leaf. Broadcasting a P-521 path requires a node that supports Hashstone. The deployed SHRINCSnet signet uses an earlier P-521 proposal at leaf version `0xc4` (x-only keys and tagged SHA-512), which is distinct from Hashstone's packed66 keys and SHAKE256 inside `0xc0` `OP_CHECKSIG*`. Confirm node support before broadcasting.
+Hashstone is an experimental draft and the managed P-521 implementation is not constant-time. Canopy v4 (Everyday) allows Schnorr alone or P-521 plus SHRINCS. Policies v5–v7 require SHRINCS and an ECC signature on every spending path. No policy allows P-521 alone. Broadcasting a P-521 path requires a node that supports Hashstone. The deployed SHRINCSnet signet uses an earlier P-521 proposal at leaf version `0xc4` (x-only keys and tagged SHA-512), which is distinct from Hashstone's packed66 keys and SHAKE256 inside `0xc0` `OP_CHECKSIG*`. Confirm node support before broadcasting.
 
 ## Policies and address keys
 
