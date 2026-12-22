@@ -981,6 +981,14 @@ static object VerifyRegistryWallet(string words, string address, Funding legacyC
         !Ok(Payment("quote", address, 0, "schnorr", coins.Select(coin => coin with { raw = null }).ToArray(), changePolicy: "v4")),
         "Send maximum uses every compatible policy and rejects silent exclusion.");
 
+    // At 2 sat/vB, the v4 input costs 3,114 sats to add, but v7 costs only 3,048.
+    Funding[] candidates = [coins[1] with { raw = null }, coins[0] with { value = 3_070, raw = null },
+        coins[3] with { value = 3_060, raw = null }];
+    var max = Payment("quote", address, 0, "hybrid", candidates, changePolicy: "v6");
+    Require(Ok(max) && max.GetProperty("amount").GetInt64() == 41_828 &&
+        Ok(Payment("quote", address, 41_828, "hybrid", candidates, changePolicy: "v6")),
+        "Skip an uneconomic v4 input without overlooking a smaller, cheaper v7 input.");
+
     var v5Signed = Payment("sign", address, 25_000, "p521-shrincs", [coins[1]], changePolicy: "v5");
     Require(Ok(v5Signed), "Sign a Canopy v5 single-leaf spend.");
     var v5Tx = Transaction.Parse(v5Signed.GetProperty("hex").GetString()!, Bitcoin.Instance.Shrincsnet);

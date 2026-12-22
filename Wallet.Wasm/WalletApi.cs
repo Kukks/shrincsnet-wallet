@@ -322,7 +322,7 @@ internal static class WalletApi
             if (!exactInputs && input.Coin.Value <= afterFee - beforeFee)
             {
                 transaction.Inputs.RemoveAt(transaction.Inputs.Count - 1);
-                break;
+                continue;
             }
             selected.Add(input);
             total += input.Coin.Value;
