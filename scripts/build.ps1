@@ -4,32 +4,7 @@ param()
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
-$nbitcoinUrl = 'https://github.com/Kukks/NBitcoin.git'
-$nbitcoinCommit = '9421e39c21841847e0812f15bfb0fac8bff89398'
-$dependency = Join-Path $repoRoot '.deps/NBitcoin'
-
-if (-not (Test-Path -LiteralPath (Join-Path $dependency '.git'))) {
-    New-Item -ItemType Directory -Force -Path $dependency | Out-Null
-    git -C $dependency init --quiet
-    git -C $dependency remote add origin $nbitcoinUrl
-}
-
-if (git -C $dependency status --porcelain) {
-    throw 'The NBitcoin checkout contains local changes. Keep it clean for the pinned build.'
-}
-
-$PSNativeCommandUseErrorActionPreference = $false
-git -C $dependency cat-file -e "$nbitcoinCommit^{commit}" 2>$null
-$PSNativeCommandUseErrorActionPreference = $true
-if ($LASTEXITCODE -ne 0) {
-    git -C $dependency fetch --depth 1 $nbitcoinUrl $nbitcoinCommit
-}
-
-git -C $dependency checkout --detach $nbitcoinCommit
-$dependencyHead = git -C $dependency rev-parse HEAD
-if ($dependencyHead -ne $nbitcoinCommit -or (git -C $dependency status --porcelain)) {
-    throw 'The NBitcoin checkout must be clean and at the pinned commit.'
-}
+& (Join-Path $PSScriptRoot 'prepare-nbitcoin.ps1')
 
 $project = Join-Path $repoRoot 'Wallet.Wasm/Wallet.Wasm.csproj'
 if (-not (Test-Path -LiteralPath (Join-Path $repoRoot 'Wallet.Wasm/WalletApi.cs'))) {

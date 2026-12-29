@@ -3,13 +3,12 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 
 const source = await readFile(new URL("../web/address-cache.js", import.meta.url), "utf8");
-const { createAddressCache: createCache, clearAddressCache } = await import("data:text/javascript;charset=utf-8," + encodeURIComponent(source));
-const createAddressCache = (words, walletId, recordId) => createCache(words, walletId, recordId, "v2");
+const { createAddressCache, clearAddressCache } = await import("data:text/javascript;charset=utf-8," + encodeURIComponent(source));
 const words = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
 const otherWords = "zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo wrong";
 const walletId = "test-wallet";
 const recordId = "test-record";
-const batch = Buffer.alloc(4 * 48 + 32, 0x11).toString("base64");
+const batch = Buffer.alloc(4 * 2 * (48 + 66) + 32, 0x11).toString("base64");
 const entries = new Map();
 let storageEnabled = true;
 
@@ -70,57 +69,21 @@ test("wrong key, wrong scope, malformed or moved data are cache misses", async (
   assert.equal(entries.size, 0);
 });
 
-test("v3 and v2 caches cannot reuse one another's ciphertext even with the same wallet ID", async () => {
-  const v2 = createAddressCache(words, walletId, recordId);
-  const v3 = createCache(words, walletId, recordId, "v3");
-  await v2.write(0, 0, 4, batch);
-  assert.equal(await v3.read(0, 0, 4), undefined);
-  const [v2Name, v2Entry] = [...entries.entries()][0];
-  const v3Name = v2Name.replace("/v2/", "/v3/");
-  entries.set(v3Name, v2Entry);
-  assert.equal(await v3.read(0, 0, 4), undefined);
-  await v3.write(0, 0, 4, batch);
-  assert.equal(await v3.read(0, 0, 4), batch);
-  assert.equal(entries.get(v2Name), v2Entry);
+test("the address cache requires both key sets and ignores retired entries", async () => {
+  const cache = createAddressCache(words, walletId, recordId);
+  const old = "shrincsnet-wallet/address-cache/v4-v8/" + recordId + "/0/0";
+  entries.set(old, "old ciphertext");
+  for (const size of [48, 48 + 66]) {
+    const truncated = Buffer.alloc(2 * size + 32, 0x55).toString("base64");
+    await cache.write(0, 0, 2, truncated);
+    assert.equal(await cache.read(0, 0, 2), undefined);
+  }
+  const bothSets = Buffer.alloc(2 * 2 * (48 + 66) + 32, 0x66).toString("base64");
+  await cache.write(0, 0, 2, bothSets);
+  assert.equal(await cache.read(0, 0, 2), bothSets);
   clearAddressCache(recordId);
-  assert.equal(entries.size, 0);
-});
-
-test("v4 caches store SHRINCS and P-521 keys separately from v3", async () => {
-  const v3 = createCache(words, walletId, recordId, "v3");
-  const v4 = createCache(words, walletId, recordId, "v4");
-  await v3.write(0, 0, 4, batch);
-  assert.equal(await v4.read(0, 0, 4), undefined);
-  const [v3Name, v3Entry] = [...entries.entries()][0];
-  const v4Name = v3Name.replace("/v3/", "/v4/");
-  entries.set(v4Name, v3Entry);
-  assert.equal(await v4.read(0, 0, 4), undefined);
-  await v4.write(0, 0, 4, batch);
-  assert.equal(entries.get(v4Name), v3Entry);
-  const v4Batch = Buffer.alloc(4 * (48 + 66) + 32, 0x22).toString("base64");
-  await v4.write(0, 0, 4, v4Batch);
-  assert.notEqual(entries.get(v4Name), v3Entry);
-  assert.equal(await v4.read(0, 0, 4), v4Batch);
-  assert.equal(await v3.read(0, 0, 4), batch);
-  clearAddressCache(recordId);
-  assert.equal(entries.size, 0);
-});
-
-test("policy caches are isolated and v7 uses the SHRINCS-only key layout", async () => {
-  const v5 = createCache(words, walletId, recordId, "v4-v5");
-  const v6 = createCache(words, walletId, recordId, "v4-v6");
-  const v7 = createCache(words, walletId, recordId, "v4-v7");
-  const p521Batch = Buffer.alloc(4 * (48 + 66) + 32, 0x33).toString("base64");
-  const shrincsBatch = Buffer.alloc(4 * 48 + 32, 0x44).toString("base64");
-  await v5.write(0, 0, 4, p521Batch);
-  assert.equal(await v6.read(0, 0, 4), undefined);
-  assert.equal(await v7.read(0, 0, 4), undefined);
-  assert.equal(await v7.write(0, 0, 4, p521Batch), undefined);
-  await v7.write(0, 0, 4, shrincsBatch);
-  assert.equal(await v7.read(0, 0, 4), shrincsBatch);
-  assert.equal(await v5.read(0, 0, 4), p521Batch);
-  clearAddressCache(recordId);
-  assert.equal(entries.size, 0);
+  assert.deepEqual([...entries], [[old, "old ciphertext"]]);
+  entries.clear();
 });
 
 test("closing the cache invalidates pending writes and unavailable storage is optional", async () => {

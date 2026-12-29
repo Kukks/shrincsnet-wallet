@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { connectElectrum, ELECTRUM_URL } from "../web/electrum.js";
-import { API, GENESIS, HASHCOVER_BLOCK, HASHCOVER_HEIGHT, openWalletScanner } from "../web/network.js";
+import { API, GENESIS, HASHSTONE_BLOCK, HASHSTONE_HEIGHT, openWalletScanner } from "../web/network.js";
 
 function fakeSocket(t, onSend) {
   const sockets = [];
@@ -38,11 +38,11 @@ function fakeSocket(t, onSend) {
 }
 
 const genesis = "0100000000000000000000000000000000000000000000000000000000000000000000003ba3edfd7a7b12b27ac72c3e67768f617fc81bc3888a51323a9fb8aa4b1e5e4a008f4d5fae77031e8ad22203";
-const activation = "0000002083fd5fc455f8beda229b9aae1b9ef88c7630f82d0c3b996aa6ce84de8601000058315e0dec52fb339ad2bcba83066002d9a6baefe14f9be642885dc5d9fd05f83a8a1c6bae77031ed2113800";
+const activation = "00000020f61eee3b63a380a477a063af32b2bbc97c9ff9f01f2c4225e973988108000000d1b2f5a212d4ffd6b9c659df966e604e6a925b1c18dce56497853012e2805907a1c92b6bae77031ec4440800";
 
 function chainReply({ method, params }) {
   if (method === "blockchain.block.header") return params[0] === 0 ? genesis : activation;
-  if (method === "blockchain.headers.subscribe") return { height: HASHCOVER_HEIGHT, hex: activation };
+  if (method === "blockchain.headers.subscribe") return { height: HASHSTONE_HEIGHT, hex: activation };
   assert.equal(method, "blockchain.scripthash.subscribe");
   return null;
 }
@@ -105,12 +105,12 @@ test("an Electrum chain with a mismatched checkpoint falls back to the pinned ex
   const sockets = fakeSocket(t, (socket, calls) => {
     assert.deepEqual(calls.map(x => [x.method, x.params]), [
       ["blockchain.block.header", [0]],
-      ["blockchain.block.header", [HASHCOVER_HEIGHT]],
+      ["blockchain.block.header", [HASHSTONE_HEIGHT]],
       ["blockchain.headers.subscribe", []]
     ]);
     socket.reply(calls.map(({ id }, index) => ({
       jsonrpc: "2.0", id,
-      result: index === 2 ? { height: HASHCOVER_HEIGHT, hex: wrongHeader } : wrongHeader
+      result: index === 2 ? { height: HASHSTONE_HEIGHT, hex: wrongHeader } : wrongHeader
     })));
   });
   const address = "tb1zd8qd9ha9sult899pgpjqd7lqwfnsjkta98djs533e084rcpuhhpqye7xhs";
@@ -118,10 +118,9 @@ test("an Electrum chain with a mismatched checkpoint falls back to the pinned ex
   const emptyStats = { tx_count: 0, funded_txo_sum: 0, spent_txo_sum: 0 };
   const handlers = new Map([
     ["/block-height/0", GENESIS],
-    ["/block-height/" + HASHCOVER_HEIGHT, HASHCOVER_BLOCK],
+    ["/block-height/" + HASHSTONE_HEIGHT, HASHSTONE_BLOCK],
     ["/blocks/tip/hash", tip],
-    ["/block/" + tip, { id: tip, height: HASHCOVER_HEIGHT }],
-    ["/v1/p2mr/tripwire", { supported: true, active: true, tripped: false }],
+    ["/block/" + tip, { id: tip, height: HASHSTONE_HEIGHT }],
     ["/address/" + address, { address, chain_stats: emptyStats, mempool_stats: emptyStats }]
   ]);
   const requests = [];

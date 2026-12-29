@@ -5,12 +5,12 @@ import { createDerivationPool } from "../web/derivation-pool.js";
 
 const id = "a0".repeat(16);
 const words = "disposable recovery phrase fixture";
-const restore = { ok: true, id, profile: "v2" };
+const restore = { ok: true, id, profile: "hashstone" };
 const asset = { url: "http://localhost/_framework/dotnet.native.wasm", integrity: "sha256-test", bytes: new Blob(["runtime"]) };
 const batch = (start, count = 4) => ({ op: "addresses", branch: 0, start, count });
 const yieldTurn = () => new Promise(resolve => setImmediate(resolve));
 
-function fixture(t, { cores = 16, memory = 8, WorkerAvailable = true, shareAsset = true, profile = "v2" } = {}) {
+function fixture(t, { cores = 16, memory = 8, WorkerAvailable = true, shareAsset = true, profile = "hashstone" } = {}) {
   const workers = [];
   const calls = [];
   const abort = new AbortController();
@@ -54,7 +54,7 @@ test("allocates bounded disjoint jobs and returns only the primary signer's outp
   assert.deepEqual(calls.map(call => call.request), [batch(0)]);
   assert.equal(workers.length, 3);
   for (const worker of workers) {
-    assert.deepEqual(worker.requests.map(item => item.request), [{ op: "restore", words, profile: "v2" }]);
+    assert.deepEqual(worker.requests.map(item => item.request), [{ op: "restore", words, profile: "hashstone" }]);
     assert.equal(worker.requests[0].asset, asset);
     worker.reply(restore);
   }
@@ -125,8 +125,9 @@ test("rejects helper wallet mismatches and recovers a crashed lane without its l
   await Promise.all(jobs);
 });
 
-for (const profile of ["v3", "v4"]) {
-  test(`${profile} helpers must return the expected profile even when the fingerprint matches`, async t => {
+for (const retired of ["v2", "v3", "v4"]) {
+  const profile = "hashstone";
+  test(`${profile} helpers reject ${retired} even when the fingerprint matches`, async t => {
     const { pool, calls, workers } = fixture(t, { profile, cores: 6 });
     const jobs = [0, 4, 8].map(start => pool.derive(batch(start)));
     assert.equal(workers.length, 2);
@@ -136,7 +137,7 @@ for (const profile of ["v3", "v4"]) {
       assert.equal(request.profile, profile);
       assert.deepEqual(request.request, { op: "restore", words, profile });
     }
-    workers[0].reply(restore);
+    workers[0].reply({ ...restore, profile: retired });
     assert.equal(workers[0].terminated, true);
     workers[1].reply({ ...restore, profile });
     assert.deepEqual(workers[1].requests[1].request, batch(4));
@@ -151,31 +152,9 @@ for (const profile of ["v3", "v4"]) {
   });
 }
 
-test("v4 helpers retain the policy of each derivation batch", async t => {
-  const { pool, calls, workers } = fixture(t, { profile: "v4", cores: 6 });
-  const jobs = [
-    { ...batch(0), policy: "v5" },
-    { ...batch(4), policy: "v6" },
-    { ...batch(8), policy: "v7" }
-  ].map(request => pool.derive(request));
-  assert.equal(workers.length, 2);
-  for (const worker of workers) worker.reply({ ...restore, profile: "v4" });
-  assert.deepEqual(workers.map(worker => worker.requests[1].request), [
-    { op: "addresses", branch: 0, start: 4, count: 4, policy: "v6" },
-    { op: "addresses", branch: 0, start: 8, count: 4, policy: "v7" }
-  ]);
-  workers[0].reply({ ok: true, cache: "cache-v6" });
-  workers[1].reply({ ok: true, cache: "cache-v7" });
-  calls[0].done();
-  for (const [index, request, cache] of [
-    [1, { ...batch(4), policy: "v6" }, "cache-v6"],
-    [2, { ...batch(8), policy: "v7" }, "cache-v7"]
-  ]) {
-    await yieldTurn();
-    assert.deepEqual(calls[index].request, { ...request, cache });
-    calls[index].done();
-  }
-  await Promise.all(jobs);
+test("the pool refuses retired profiles before starting helpers", t => {
+  for (const profile of ["v1", "v2", "v3", "v4", "v8"])
+    assert.throws(() => fixture(t, { profile }), /Unsupported derivation profile/);
 });
 
 test("startup timeout leaves unassigned work free for the signer and retires the silent helper", async t => {
@@ -277,7 +256,7 @@ async function checkWorker(t, profile, signerWallet) {
   assert.equal(await scope.native.text(), "runtime");
   await assert.rejects(scope.load("dotnetwasm", "dotnet.native.wasm", asset.url, "sha256-different"), /did not match/);
   assert.equal((await invoke(request)).ok, false);
-  assert.equal((await invoke(batch(0), undefined, profile === "v2" ? "v3" : "v2")).ok, false);
+  assert.equal((await invoke(batch(0), undefined, "v4")).ok, false);
   assert.equal((await invoke(batch(0), undefined, profile, "66".repeat(16))).ok, false);
   for (const op of ["create", "sign", "quote", "lock", "watch", "tree", "exportPsbt", "importPsbt"]) {
     assert.equal((await invoke({ op })).ok, false);
@@ -293,14 +272,11 @@ async function checkWorker(t, profile, signerWallet) {
   }
 }
 
-for (const profile of ["v2", "v3", "v4"]) {
-  test(`a derivation worker only restores Canopy ${profile} once and exports address caches`,
-    t => checkWorker(t, profile, { ...restore, profile }));
+test("a derivation worker only restores Hashstone once and exports address caches",
+  t => checkWorker(t, "hashstone", restore));
+for (const profile of ["v1", "v2", "v3", "v4"]) {
+  test("a derivation worker rejects a signer returning " + profile,
+    t => checkWorker(t, "hashstone", { ...restore, profile }));
 }
-test("a derivation worker denies addresses when v3 restore returns v2", t => checkWorker(t, "v3", restore));
-test("a derivation worker denies addresses for an unexpected v3 fingerprint",
-  t => checkWorker(t, "v3", { ...restore, profile: "v3", id: "66".repeat(16) }));
-test("a derivation worker denies addresses when v4 restore returns v3",
-  t => checkWorker(t, "v4", { ...restore, profile: "v3" }));
-test("a derivation worker denies addresses for an unexpected v4 fingerprint",
-  t => checkWorker(t, "v4", { ...restore, profile: "v4", id: "66".repeat(16) }));
+test("a derivation worker denies addresses for an unexpected fingerprint",
+  t => checkWorker(t, "hashstone", { ...restore, id: "66".repeat(16) }));

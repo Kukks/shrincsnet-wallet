@@ -1,0 +1,53 @@
+{
+  "words": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+  "outputs": [
+    {
+      "branch": 0,
+      "index": 0,
+      "address": "tb1zr47mptp572meu9vqwrhflj47svq8q49pkrnuc6qmfyhcyj2hdzuqrdyr2j",
+      "root": "1d7db0ac34f2b79e158070ee9fcabe83007054a1b0e7cc681b492f82495768b8",
+      "scripts": {
+        "schnorr": "208909c6a4d57aaab9e7f144957fd8edf3dc09b15b2e6f315bf1fba1b1012f25b3ac",
+        "p521": "4280e08efd74f6e75da6a8681fe6a99bb3ded73225dcb6090751565bf23f3666ebf5d3cbdec9b32d88974f92bf8812bbf363a1eb547b159ff3d2c048b93a488e3fd00cac",
+        "shrincs": "30062573e172e9a4b947ed1a1cb4f830b94e2ed11aeab270cc352d4dd4198cc531f301acc67b99cbd68c7c2c5b19e7b753ac",
+        "schnorr-p521-shrincs": "20690bf01a4512b3d488e560ad9df77c263f8d4e0f664768eec5b72aab02453f5fad4200b0cbb08e04b471976e14e2d3671a3256700fc072aa017ed170472d1d0b79f803ffc4330be353b925450fd95d5c5b48801c7a4331bb1866f9c59f5d2e32005c17b2ad30e2ecccd9df8540f3cccabc7c1eec825f1459a00c5ac3b4f0f7a86d023d3954b7155f8d0985a28afc8d5ed3816d8f8ed8ac"
+      }
+    },
+    {
+      "branch": 0,
+      "index": 1,
+      "address": "tb1z4fz0uksje5l57msmse22g08v406py8kp9er78jey3dmvynszdz6sqkjt9j",
+      "root": "aa44fe5a12cd3f4f6e1b8654a43cecabf4121ec12e47e3cb248b76c24e0268b5",
+      "scripts": {
+        "schnorr": "20f3212bf611224e82e01ea81c49b9fc8246b85f98c6f107ba8c52f4647e4cec2eac",
+        "p521": "4281bd482d32a811d8f8315b2de132d47277aba11bf56f5233b787a2630d20ee52b86bbec0e7bb2cc97da2d2340e7af39124054e93e13c610d603ddbf8dc6a52b5f973ac",
+        "shrincs": "301bbbc6c2b6094a202105995fa37ede117704df4f86b2049bcd175041ac1e6149672b35d9111dd59ba92db3d3b1cafa5aac",
+        "schnorr-p521-shrincs": "208d0834334dc61d03d7e23007812e1b1c4e0d8a0accdad270a3ad9f069636cec6ad42812aad16ac997ea78e718d5f23066bbb9cdf9b3f1af4c8094ea08b44a3f70c82300c94b66dc68f7d81fc83b4f3899b5a6105194f3ca161a75cba14640c429e225604ad302054614f240a10a6bb5c87de67f8382083c07f1da8d1abad13ed9c978909bbf509d7539bb63f0bcd8760aed52ce39c36ac"
+      }
+    },
+    {
+      "branch": 1,
+      "index": 0,
+      "address": "tb1z64p48jcg7xzfxmfs97vl5729n0hv2gfyz9n0xq7jks4hu98pavqs2r5lnq",
+      "root": "d54353cb08f184936d302f99fa79459beec521241166f303d2b42b7e14e1eb01",
+      "scripts": {
+        "schnorr": "20d174e291f6696a3aea277faa2edb1a827d1a45794bac0b06a5f1d2877cc3b633ac",
+        "p521": "420133f16fc0af4c7c2ded3d5961471554d0fee6e629b7d45769e7bb1aa420372c45172b58afee2c8b11aba4a5734982b4a7607817b28f6c264205e32bb96b1f3e8596ac",
+        "shrincs": "3002815dfb40a96564b94e89a297dc85b50cb7e584b0fa6b90f31852efa9695bc596377b56601382d8a525e9accfda0fdeac",
+        "schnorr-p521-shrincs": "20901317a370fe092cfe892d195bc26c1dc861c72f13104ccd00da994923f63dffad4201bccccb72cc14b74e873666c80b82405339631987a0bbd18c659e3916d3c7529a58555f45497ee911c42b7ed440f0dc4b28fcb6b9f2e5cc12894688fe168ce17010ad301848e6f9ef0fffc2511e780a8dae788b333196b6496edab24f18fe4e2a2afe5c5518669228f845f43e59676839d46701ac"
+      }
+    },
+    {
+      "branch": 1,
+      "index": 1,
+      "address": "tb1zjswethe2pvje3j4z0xt3pzqc59vpvzhulcjrrc2gtyq4f3fp5jdqm64rz5",
+      "root": "941d95df2a0b2598caa27997108818a158160afcfe2431e148590154c521a49a",
+      "scripts": {
+        "schnorr": "20507b076fe121cc602423312a6b64b38e93e07b2a1f8004d422c9c09bebaf5af1ac",
+        "p521": "4200f77a997b87a4cc0665c8fa85d75929bf7adad0b68935ba973dfb204998d9935c08909ee48776b7d63cda9049eafdd921d3704d7d4e3c59904ff912746162be2b0bac",
+        "shrincs": "30304b3493f94d77b7752d27174dec0ca823f4121f908f2491f09aa5824612b877090131851ad2bd19b94faf0971814ad4ac",
+        "schnorr-p521-shrincs": "2007c31b9d9be9d2e1f51376dbc1d740cf9f9261a60857a3f796e7153029886aedad4280a59aa1b20c58bce77cd030c73ed7c58eecb1e7c7f96716f04d567a07f56220fdb0a8135f06b4d72f984390ecf39aaaf94fb838eb160f5a0e17ce96d5589653dc89ad301acc9e71522896fa792f983399399269bf3d2dc7be00d01dccdc2522cb5768762e9a7f47c0351a3d9e5e66a4620c7fcaac"
+      }
+    }
+  ]
+}

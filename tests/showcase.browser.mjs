@@ -94,14 +94,14 @@ try {
 
   const tree = page.locator('#canopy-tree');
   const paths = tree.getByRole('tablist', { name: 'Spend paths' });
-  const tabs = ['Schnorr', 'SHRINCS'].map(name => paths.getByRole('tab', { name, exact: true }));
+  const tabs = first.tree.leaves.map(({ name }) => paths.getByRole('tab', { name, exact: true }));
   const panel = tree.getByRole('tabpanel');
   const proof = panel.locator('.canopy-leaf-evidence');
   const proofToggle = proof.locator(':scope > summary');
   await tabs[0].waitFor();
   assert.equal(await tabs[0].getAttribute('aria-selected'), 'true');
-  for (const opcode of ['OP_CHECKSIG', 'OP_CHECKSHRINCS', 'OP_DROP']) {
-    assert.ok(await tree.locator('.canopy-branch-opcodes').getByText(opcode, { exact: true }).isVisible());
+  for (const opcode of ['OP_CHECKSIG', 'OP_CHECKSIGVERIFY', 'OP_PUSHBYTES_48']) {
+    assert.ok(await tree.locator('.canopy-branch-opcodes').getByText(opcode, { exact: true }).first().isVisible());
   }
   await tabs[0].focus();
   await tabs[0].press('ArrowRight');
@@ -110,14 +110,14 @@ try {
   await tabs[1].press('Home');
   assert.equal(await tabs[0].getAttribute('aria-selected'), 'true');
   assert.equal(await tree.locator('.canopy-root > code').textContent(), first.tree.root);
-  const derivation = tree.getByText('Key derivation · Canopy v1', { exact: true });
+  const derivation = tree.getByText('Key derivation · Canopy · Hashstone', { exact: true });
   await derivation.click();
-  assert.ok(await tree.getByText("m/1212433201'/1'/2'/1850'/0/0", { exact: true }).isVisible());
-  assert.ok(await tree.getByText("m/1212433201'/1'/2'/1850'/0'/0'", { exact: true }).isVisible());
+  assert.ok(await tree.getByText("m/1212433201'/1'/0'/1858'/0/0", { exact: true }).isVisible());
+  assert.ok(await tree.getByText("m/360'/1'/1858'/0'/0'", { exact: true }).isVisible());
   await derivation.click();
   await tabs[1].click();
   await proofToggle.click();
-  for (const [label, hex] of [['Control block · 33 B', first.tree.leaves[1].control], ['Sibling leaf hash', first.tree.leaves[0].hash]]) {
+  for (const [label, hex] of [['Control block · 65 B', first.tree.leaves[1].control], ['Sibling leaf hash', first.tree.leaves[0].hash]]) {
     const row = proof.locator('.canopy-proof-value').filter({ has: page.getByText(label, { exact: true }) });
     await row.locator('summary').click();
     assert.ok(await row.getByText(hex, { exact: true }).isVisible());
@@ -136,8 +136,8 @@ try {
   assert.equal(await tabs[1].getAttribute('aria-selected'), 'true');
   assert.equal(await proof.getAttribute('open'), null);
   await derivation.click();
-  assert.ok(await tree.getByText("m/1212433201'/1'/2'/1850'/1/19", { exact: true }).isVisible());
-  assert.ok(await tree.getByText("m/1212433201'/1'/2'/1850'/1'/0'", { exact: true }).isVisible());
+  assert.ok(await tree.getByText("m/1212433201'/1'/0'/1858'/1/19", { exact: true }).isVisible());
+  assert.ok(await tree.getByText("m/360'/1'/1858'/1'/19'", { exact: true }).isVisible());
   await page.getByLabel('Filter watched addresses').selectOption('all');
   await page.getByLabel('Find a watched address').fill('');
   await page.getByRole('button', { name: 'Receive / 0 ' + first.tree.address }).click();
@@ -189,8 +189,8 @@ try {
         await tree.screenshot({ path: join(shots, `after-360-${leaf.name.toLowerCase()}-proof.png`) });
         if (index === 1) await page.screenshot({ path: join(shots, 'after-360-expanded-full.png'), fullPage: true });
       }
-      const values = [leaf.hash, leaf.script, leaf.control, leaf.control.slice(2), leaf.opcodes.at(-2).data];
-      if (index === 1) values.push(leaf.opcodes[0].data);
+      const values = [leaf.hash, leaf.script, leaf.control, leaf.control.slice(2, 66), leaf.control.slice(66),
+        ...leaf.opcodes.filter(op => op.role).map(op => op.data)];
       const rows = values.map(hex => proof.locator('.canopy-proof-row').filter({ has: page.getByText(hex, { exact: true }) }));
       for (const [field, row] of rows.entries()) {
         const hex = values[field];
@@ -207,7 +207,7 @@ try {
           text.selectNodeContents(code);
           return [...text.getClientRects()].some(rect => rect.left < row.left || rect.right > row.right + 1);
         }), false, `Full ${leaf.name} proof data must wrap inside its row at ${width}px`);
-        if (shots && width === 360 && hex === leaf.script && index === 1) {
+        if (shots && width === 360 && hex === leaf.script && index === 2) {
           await tree.screenshot({ path: join(shots, 'after-360-shrincs-full-script.png') });
         }
         await reveal.click();
@@ -256,11 +256,11 @@ try {
   const inspector = page.getByRole('dialog', { name: 'Transaction witness' });
   await inspector.getByText('P2MR script path', { exact: true }).waitFor();
   await inspector.getByText('5,777 B', { exact: true }).waitFor();
-  await inspector.getByText('33 B', { exact: true }).waitFor();
+  await inspector.getByText('65 B', { exact: true }).waitFor();
   assert.ok(await inspector.locator('summary').getByText('Stateless SHRINCS signature', { exact: true }).isVisible());
   if (shots) await page.screenshot({ path: join(shots, 'canopy-witness-desktop.png') });
   await inspector.locator('summary').getByText('Leaf script', { exact: true }).click();
-  assert.ok(await inspector.getByText('OP_CHECKSHRINCS', { exact: true }).isVisible());
+  assert.ok(await inspector.getByText('OP_CHECKSIG', { exact: true }).isVisible());
   await page.setViewportSize({ width: 390, height: 844 });
   if (shots) await page.screenshot({ path: join(shots, 'canopy-witness-mobile.png') });
   await page.getByRole('button', { name: 'Close witness inspector' }).click();
@@ -284,17 +284,16 @@ try {
     const { invoke } = await import('./engine.js');
     return invoke({ op: 'inspect', hex });
   }, raw);
-  const checkpoint = '0000017290092a4e4828d1831cbe749c56fb938e8c1fb87e784825f31a91bf3f';
+  const checkpoint = '000001b79fd622b52cdda534e19b38d95414b0aa1ed7fa408e02c6ea7606c6bb';
   const tip = 'ff'.repeat(32);
   const explorer = 'https://mempool.shrincsnet.com/';
   await page.route(explorer + 'api/**', route => {
     const url = new URL(route.request().url());
     const responses = {
       '/api/block-height/0': '00000008819873e925422c1ff0f99f7cc9bbb232af63a077a480a3633bee1ef6',
-      '/api/block-height/1850': checkpoint,
+      '/api/block-height/1': checkpoint,
       '/api/blocks/tip/hash': tip,
       ['/api/block/' + tip]: { id: tip, height: 2000 },
-      '/api/v1/p2mr/tripwire': { supported: true, active: true, tripped: false },
       ['/api/tx/' + faucet.txid + '/hex']: raw,
       ['/api/tx/' + faucet.txid]: {
         txid: faucet.txid, weight: faucet.weight, fee: 100, status: { confirmed: true, block_time: 1800000000 },
@@ -324,71 +323,101 @@ try {
   await inspector.getByRole('button', { name: 'View address TapTree', exact: true }).click();
   await tree.getByText(first.tree.root, { exact: true }).waitFor();
 
-  const hashstoneTree = await page.evaluate(async words => {
-    const { invoke } = await import('./engine.js');
-    const { renderShowcase } = await import('./showcase.js');
-    const { renderDashboard } = await import('./dashboard.js');
-    const { renderCoinControl } = await import('./coins.js');
-    await invoke({ op: 'restore', words, profile: 'v4' });
-    const tree = await invoke({ op: 'tree', branch: 0, index: 0 });
-    const snapshot = {
-      ...window.fixtureSnapshot,
-      address: tree.address,
-      watched: [{ branch: 0, index: 0, address: tree.address, phase: 'receive', current: true, confirmed: 0, pending: 0 }],
-    };
-    renderDashboard(snapshot);
-    renderCoinControl(snapshot);
-    renderShowcase(snapshot);
-    window.fixtureSnapshot = snapshot;
-    return tree;
-  }, smokeWords);
-  await tree.getByText(hashstoneTree.root, { exact: true }).waitFor();
-  const hashstoneTabs = tree.getByRole('tablist', { name: 'Spend paths' }).getByRole('tab');
-  assert.deepEqual(await hashstoneTabs.evaluateAll(tabs => tabs.map(tab => tab.getAttribute('aria-label'))),
-    ['Schnorr', 'P-521 + SHRINCS']);
-  await hashstoneTabs.nth(1).click();
-  await tree.getByText('Hashstone · P-521 + SHRINCS', { exact: true }).waitFor();
-  const hashstonePanel = tree.getByRole('tabpanel');
-  await hashstonePanel.getByText('Script and control proof', { exact: true }).click();
-  await hashstonePanel.getByText('P-521 public key · 66 B', { exact: true }).waitFor();
-  await hashstonePanel.getByText('SHRINCS public key · 48 B', { exact: true }).waitFor();
-  for (const opcode of ['OP_PUSHBYTES_66', 'OP_CHECKSIGVERIFY', 'OP_PUSHBYTES_48', 'OP_CHECKSHRINCS']) {
-    await hashstonePanel.getByText(opcode, { exact: true }).waitFor();
+  function fundingCoin(script) {
+    const amount = Buffer.alloc(8);
+    amount.writeBigUInt64LE(180000n);
+    const raw = '0200000001' + 'cd'.repeat(32) + '0000000000ffffffff01' + amount.toString('hex') + '22' + script + '00000000';
+    return { txid: hash(hash(Buffer.from(raw, 'hex'))).reverse().toString('hex'), vout: 0, value: 180000, branch: 0, index: 0, raw };
   }
-  assert.equal(await hashstonePanel.getByText('OP_DROP', { exact: true }).count(), 0);
-  await tree.getByText('Key derivation · Canopy v4', { exact: true }).click();
-  await tree.getByText("m/1212433201'/1'/4'/1852'/0/0", { exact: true }).waitFor();
-  if (shots) await page.screenshot({ path: join(shots, 'canopy-hashstone-tree-desktop.png') });
-
-  const hashstoneValue = Buffer.alloc(8);
-  hashstoneValue.writeBigUInt64LE(180000n);
-  const hashstoneParentRaw = '0200000001' + 'cd'.repeat(32) + '0000000000ffffffff01' +
-    hashstoneValue.toString('hex') + '22' + hashstoneTree.scriptPubKey + '00000000';
-  const hashstoneTxid = hash(hash(Buffer.from(hashstoneParentRaw, 'hex'))).reverse().toString('hex');
-  const hashstoneCoin = { txid: hashstoneTxid, vout: 0, value: 180000, branch: 0, index: 0, raw: hashstoneParentRaw };
-  await page.evaluate(async ({ coin, address }) => {
+  const inspectSpend = (coin, mode) => page.evaluate(async ({ coin, mode, address }) => {
     const { invoke } = await import('./engine.js');
     const { openSignedWitness } = await import('./showcase.js');
-    const result = await invoke({ op: 'sign', address, amount: 50000, rate: 2, mode: 'hybrid',
-      changeIndex: 1, coins: [coin] });
+    const result = await invoke({ op: 'sign', address, amount: 50000, rate: 2, mode, changeIndex: 1, coins: [coin] });
     await openSignedWitness(result);
-  }, { coin: hashstoneCoin, address: hashstoneTree.address });
-  await inspector.getByText('P2MR · P-521 + SHRINCS', { exact: true }).first().waitFor();
+  }, { coin, mode, address: first.destination });
   const hashstoneStack = inspector.locator('.canopy-stack-item > summary');
-  assert.deepEqual(await hashstoneStack.locator('strong').allTextContents(),
-    ['SHRINCS signature', 'P-521 signature', 'Tapscript', 'Control block']);
-  for (const [index, size] of ['5,777 B', '132 B', '118 B', '33 B'].entries()) {
-    await hashstoneStack.nth(index).getByText(size, { exact: true }).waitFor();
+  await tree.getByText(first.tree.root, { exact: true }).waitFor();
+  const allTabs = paths.getByRole('tab');
+  assert.deepEqual(await allTabs.evaluateAll(tabs => tabs.map(tab => tab.getAttribute('aria-label'))),
+    ['Schnorr', 'P-521', 'SHRINCS', 'Schnorr + P-521 + SHRINCS']);
+  assert.deepEqual(await allTabs.locator('.canopy-branch-caption > span').allTextContents(),
+    ['64 B signature', '132 B signature', '5,777 B signature', '64 B + 132 B + 5,777 B signatures']);
+  await allTabs.first().focus();
+  await allTabs.first().press('End');
+  assert.equal(await allTabs.last().getAttribute('aria-selected'), 'true');
+
+  const branchTag = createHash('sha256').update('TapBranch').digest();
+  const parentOf = (...children) => createHash('sha256').update(branchTag).update(branchTag)
+    .update(Buffer.concat(children.map(hex => Buffer.from(hex, 'hex')).sort(Buffer.compare))).digest('hex');
+  const leafHashes = first.tree.leaves.map(leaf => leaf.hash);
+  const branchHashes = [parentOf(...leafHashes.slice(0, 2)), parentOf(...leafHashes.slice(2))];
+  assert.equal(parentOf(...branchHashes), first.tree.root);
+  const headings = [
+    ['BIP340 Schnorr', ['Public key · 32 B']],
+    ['Hashstone · P-521', ['Public key · 66 B']],
+    ['Hash-based signature', ['Public key · 48 B']],
+    ['All three signatures required', ['Schnorr public key · 32 B', 'P-521 public key · 66 B', 'SHRINCS public key · 48 B']]
+  ];
+  for (const width of [320, 360, 768, 1440]) {
+    await page.setViewportSize({ width, height: 900 });
+    const boxes = await allTabs.evaluateAll(tabs => tabs.map(tab => {
+      const { x, y, right, bottom } = tab.getBoundingClientRect();
+      return { x, y, right, bottom };
+    }));
+    assert.ok(boxes[0].x === boxes[1].x && boxes[2].x === boxes[3].x && boxes[0].right < boxes[2].x,
+      `Leaves under one Merkle branch share a column at ${width}px`);
+    assert.ok(boxes[0].bottom < boxes[1].y && boxes[2].bottom < boxes[3].y, `Sibling leaves stack at ${width}px`);
+    assert.deepEqual(await page.locator('#canopy-tree, #canopy-tree [role=tab]').evaluateAll(nodes =>
+      nodes.filter(node => node.scrollWidth > node.clientWidth).map(node => node.id)), [], `Nothing is cut off at ${width}px`);
+    for (const [index, leaf] of first.tree.leaves.entries()) {
+      const [heading, keys] = headings[index];
+      await allTabs.nth(index).click();
+      await panel.getByRole('heading', { name: heading, exact: true }).waitFor();
+      await proofToggle.click();
+      for (const key of keys) assert.ok(await proof.getByText(key, { exact: true }).isVisible());
+      for (const [label, hex] of [
+        ['Control block · 65 B', leaf.control],
+        ['Sibling leaf hash', leafHashes[index ^ 1]],
+        ['Sibling branch hash', branchHashes[index < 2 ? 1 : 0]]
+      ]) {
+        const row = proof.locator('.canopy-proof-value').filter({ has: page.getByText(label, { exact: true }) });
+        await row.locator('summary').click();
+        assert.ok(await row.getByText(hex, { exact: true }).isVisible(), `${leaf.name} ${label} at ${width}px`);
+        await row.locator('summary').click();
+      }
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), width);
+      if (shots && index === 3) await tree.screenshot({ path: join(shots, `canopy-hashstone-tree-${width}.png`) });
+      await proofToggle.click();
+    }
   }
-  assert.equal(await inspector.locator('.canopy-stack-item > summary .canopy-witness-p521').count(), 1);
-  if (shots) await page.screenshot({ path: join(shots, 'canopy-hashstone-witness-desktop.png') });
-  await inspector.locator('summary').getByText('Tapscript', { exact: true }).click();
-  await inspector.getByText('OP_CHECKSIGVERIFY', { exact: true }).waitFor();
-  await inspector.getByText('OP_CHECKSHRINCS', { exact: true }).waitFor();
-  await page.getByRole('button', { name: 'Close witness inspector' }).click();
+  await tree.getByText('Key derivation · Canopy · Hashstone', { exact: true }).click();
+  for (const [label, path] of [
+    ['Schnorr only · BIP32', "m/1212433201'/1'/0'/1858'/0/0"],
+    ['P-521 only · libp521/v4 HD', "m/1212433201'/1'/4'/1858'/0/0"],
+    ['SHRINCS only · Hardened per address', "m/360'/1'/1858'/0'/0'"],
+    ['Combined Schnorr · BIP32', "m/1212433201'/1'/0'/1859'/0/0"],
+    ['Combined P-521 · libp521/v4 HD', "m/1212433201'/1'/4'/1859'/0/0"],
+    ['Combined SHRINCS · Hardened per address', "m/360'/1'/1859'/0'/0'"]
+  ]) {
+    const row = tree.locator('.canopy-data-row').filter({ has: page.getByText(label, { exact: true }) });
+    assert.ok(await row.getByText(path, { exact: true }).isVisible(), label);
+  }
+
+  for (const [mode, name, items] of [
+    ['p521', 'P-521', [['P-521 signature', '132 B'], ['Tapscript', '68 B'], ['Control block', '65 B']]],
+    ['schnorr-p521-shrincs', 'Schnorr + P-521 + SHRINCS', [['Stateless SHRINCS signature', '5,777 B'], ['P-521 signature', '132 B'],
+      ['Schnorr signature', '64 B'], ['Tapscript', '152 B'], ['Control block', '65 B']]]
+  ]) {
+    await inspectSpend(fundingCoin(first.tree.scriptPubKey), mode);
+    await inspector.getByText('P2MR · ' + name, { exact: true }).waitFor();
+    assert.deepEqual(await hashstoneStack.evaluateAll(rows => rows.map(row =>
+      [row.querySelector('strong').textContent, row.lastElementChild.textContent])), items);
+    if (shots) await inspector.screenshot({ path: join(shots, `canopy-hashstone-${mode}-witness.png`) });
+    await page.getByRole('button', { name: 'Close witness inspector' }).click();
+  }
 
   assert.deepEqual(failures, []);
-  console.log('Showcase verified with Chromium WASM, 40 watched addresses, v1 and Hashstone v4 TapTrees, narrow widths, and signed P2MR witnesses.');
+  console.log('Verified four Hashstone paths, 40 watched addresses, proofs and signed P2MR witnesses in Chromium.');
 } finally {
   await browser.close();
   await new Promise(done => server.close(done));

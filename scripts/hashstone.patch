@@ -1,0 +1,493 @@
+diff --git a/NBitcoin/BIP174/HashcoverPSBT.cs b/NBitcoin/BIP174/HashcoverPSBT.cs
+index a86af35d126592e76ff13110d27d8960c09caef9..0c3cfe0c75704935cf976a884e96f4ec92eeaeec 100644
+--- a/NBitcoin/BIP174/HashcoverPSBT.cs
++++ b/NBitcoin/BIP174/HashcoverPSBT.cs
+@@ -126,7 +126,7 @@ namespace NBitcoin
+ 			CheckPath(input, path);
+ 			if (!input.Unknown.TryGetValue(SignatureKey(Shrincs, path, key.ToBytes(), codeSeparatorPosition), out var value))
+ 				return null;
+-			if (!ShrincsTransactionSignature.TryParse(value, out var signature))
++			if (!ShrincsTransactionSignature.TryParse(value, path.Leaf.Version, out var signature))
+ 				throw new FormatException("Invalid SHRINCS signature in a Hashcover PSBT.");
+ 			var mode = PrepareSigning(input, path, signature!.SigHash, codeSeparatorPosition, out var tx, out var precomputed);
+ 			if (!signature.Verify(key, tx, precomputed, mode))
+@@ -267,10 +267,12 @@ namespace NBitcoin
+ 		internal static void CheckFlags(ScriptVerify flags)
+ 		{
+ 			var required = ScriptVerify.Witness | ScriptVerify.Taproot | ScriptVerify.P2MR |
+-				ScriptVerify.CheckShrincs | ScriptVerify.DiscourageUpgradableTaprootVersion |
++				ScriptVerify.DiscourageUpgradableTaprootVersion |
+ 				ScriptVerify.DiscourageOpSuccess | ScriptVerify.DiscourageUpgradablePubKeyType |
+ 				ScriptVerify.DiscourageUpgradableWitnessProgram;
+-			if ((flags & required) != required)
++			var scheme = flags & (ScriptVerify.CheckShrincs | ScriptVerify.TapscriptC2);
++			if ((flags & required) != required || scheme == 0 ||
++				(scheme.HasFlag(ScriptVerify.TapscriptC2) && (flags & (ScriptVerify.CheckShrincs | ScriptVerify.P521)) != 0))
+ 				throw new ArgumentException("Use a Hashcover validation profile that rejects unrecognized leaves, opcodes and keys.", nameof(flags));
+ 		}
+ 
+diff --git a/NBitcoin/Bitcoin.Shrincsnet.cs b/NBitcoin/Bitcoin.Shrincsnet.cs
+index 5046d8659501f8a0a1ac2b3ffada5e7a15a81f41..88ca813f1e85f230d31745d48368e7f7c4eb5745 100644
+--- a/NBitcoin/Bitcoin.Shrincsnet.cs
++++ b/NBitcoin/Bitcoin.Shrincsnet.cs
+@@ -5,10 +5,10 @@ namespace NBitcoin
+ 	public static class ShrincsnetSettings
+ 	{
+ 		public const string Name = "shrincsnet";
+-		public const string Challenge = "512103e315631984f5d5cbe7e95fe0cf05e9807e90a951c63fa4c01935e59286fb612551ae";
++		public const string Challenge = "512103ccf12d97810579693a7dc0b44666bd89cb6b04a7f08a01cf10bceb2388d94c9a51ae";
+ 		public const string GenesisHash = "00000008819873e925422c1ff0f99f7cc9bbb232af63a077a480a3633bee1ef6";
+-		public const int HashcoverActivationHeight = 1850;
+-		public const string ActivationBlockHash = "0000017290092a4e4828d1831cbe749c56fb938e8c1fb87e784825f31a91bf3f";
++		public const int HashstoneActivationHeight = 1;
++		public const string ActivationBlockHash = "000001b79fd622b52cdda534e19b38d95414b0aa1ed7fa408e02c6ea7606c6bb";
+ 		public const string PeerHost = "shrincsnet.com";
+ 	}
+ 
+diff --git a/NBitcoin/BuilderExtensions/HashcoverBuilderExtension.cs b/NBitcoin/BuilderExtensions/HashcoverBuilderExtension.cs
+index 2eb9d0aeb6b6e9b1e62e9baefc60bc8316a705eb..1851dc216ff788089bc3807224f068040409bf30 100644
+--- a/NBitcoin/BuilderExtensions/HashcoverBuilderExtension.cs
++++ b/NBitcoin/BuilderExtensions/HashcoverBuilderExtension.cs
+@@ -41,7 +41,8 @@ namespace NBitcoin.BuilderExtensions
+ 				throw new ArgumentNullException(nameof(satisfy));
+ 			if (maximumStackElementSizes is null)
+ 				throw new ArgumentNullException(nameof(maximumStackElementSizes));
+-			if (path.Leaf.Version != TapLeafVersion.C0 || !path.VerifyCommitment(coin.ScriptPubKey))
++			bool c2 = path.Leaf.Version == TapLeafVersion.C2 && (flags & ScriptVerify.TapscriptC2) != 0;
++			if ((path.Leaf.Version != TapLeafVersion.C0 && !c2) || !path.VerifyCommitment(coin.ScriptPubKey))
+ 				throw new ArgumentException("The selected tapscript path does not match the coin.", nameof(path));
+ 			HashcoverPSBT.CheckFlags(flags);
+ 			var sizes = maximumStackElementSizes.Take(1001).ToArray();
+diff --git a/NBitcoin/Crypto/Shrincs/ShrincsPrivateKey.cs b/NBitcoin/Crypto/Shrincs/ShrincsPrivateKey.cs
+index de9e6562e1189bf60d359be24d2d071a33e901b2..40fcb3fb9308d4e2b6ee5737825ec90688606f9b 100644
+--- a/NBitcoin/Crypto/Shrincs/ShrincsPrivateKey.cs
++++ b/NBitcoin/Crypto/Shrincs/ShrincsPrivateKey.cs
+@@ -172,7 +172,11 @@ namespace NBitcoin.Crypto
+ 		/// <param name="randomness">Empty for deterministic stateless signing, or 16 random bytes for hedged stateless signing.</param>
+ 		/// <param name="state">Durable leaf allocator. An absent allocator, unavailable state or exhaustion selects stateless signing.</param>
+ 		public byte[] Sign(ReadOnlySpan<byte> message, ReadOnlySpan<byte> context = default,
+-			ReadOnlySpan<byte> randomness = default, IShrincsState? state = null)
++			ReadOnlySpan<byte> randomness = default, IShrincsState? state = null) =>
++			Sign(message, context, randomness, state, false);
++
++		internal byte[] Sign(ReadOnlySpan<byte> message, ReadOnlySpan<byte> context, ReadOnlySpan<byte> randomness,
++			IShrincsState? state, bool bip363)
+ 		{
+ 			if (context.Length > byte.MaxValue)
+ 				throw new ArgumentException("A SHRINCS context may contain at most 255 bytes.", nameof(context));
+@@ -193,7 +197,7 @@ namespace NBitcoin.Crypto
+ 					// A later failure still consumes this reservation.
+ 					_lastReserved = reserved;
+ 					if (reserved < LeafCount)
+-						return SignStateful(hash, reserved, message, context);
++						return SignStateful(hash, reserved, message, context, bip363);
+ 				}
+ 
+ 				byte[] signature = new byte[StatelessSignatureSize];
+@@ -212,7 +216,7 @@ namespace NBitcoin.Crypto
+ 			}
+ 		}
+ 
+-		private byte[] SignStateful(ShrincsHash hash, int counter, ReadOnlySpan<byte> message, ReadOnlySpan<byte> context)
++		private byte[] SignStateful(ShrincsHash hash, int counter, ReadOnlySpan<byte> message, ReadOnlySpan<byte> context, bool bip363)
+ 		{
+ 			int depth = _depth;
+ 			ulong index = (ulong)counter;
+@@ -223,7 +227,7 @@ namespace NBitcoin.Crypto
+ 			}
+ 
+ 			int height = RootHeight - depth;
+-			int indexSize = LeafIndexSize(depth);
++			int indexSize = LeafIndexSize(depth, bip363);
+ 			int headerSize = SignatureHeaderSize + indexSize;
+ 			byte[] signature = new byte[headerSize + StatefulBodySize(depth)];
+ 			signature[0] = (byte)height;
+diff --git a/NBitcoin/Crypto/Shrincs/ShrincsPublicKey.cs b/NBitcoin/Crypto/Shrincs/ShrincsPublicKey.cs
+index 7c1ad6f0b4cf45c51d8f0982eb718d9df28f46a6..c7456208a31858f4c7162fe9cd0d8609a5614b35 100644
+--- a/NBitcoin/Crypto/Shrincs/ShrincsPublicKey.cs
++++ b/NBitcoin/Crypto/Shrincs/ShrincsPublicKey.cs
+@@ -38,7 +38,10 @@ namespace NBitcoin.Crypto
+ 		internal ReadOnlySpan<byte> StatefulRoot => _bytes.AsSpan(2 * ElementSize, ElementSize);
+ 
+ 		/// <summary>Verifies a signature using the same context supplied when signing.</summary>
+-		public bool Verify(ReadOnlySpan<byte> message, ReadOnlySpan<byte> signature, ReadOnlySpan<byte> context = default)
++		public bool Verify(ReadOnlySpan<byte> message, ReadOnlySpan<byte> signature, ReadOnlySpan<byte> context = default) =>
++			Verify(message, signature, context, false);
++
++		internal bool Verify(ReadOnlySpan<byte> message, ReadOnlySpan<byte> signature, ReadOnlySpan<byte> context, bool bip363)
+ 		{
+ 			if (context.Length > byte.MaxValue || signature.IsEmpty)
+ 				return false;
+@@ -56,7 +59,7 @@ namespace NBitcoin.Crypto
+ 			}
+ 
+ 			int depth = RootHeight - height;
+-			int indexSize = LeafIndexSize(depth);
++			int indexSize = LeafIndexSize(depth, bip363);
+ 			int headerSize = SignatureHeaderSize + indexSize;
+ 			if (signature.Length != headerSize + StatefulBodySize(depth))
+ 				return false;
+@@ -75,7 +78,7 @@ namespace NBitcoin.Crypto
+ 			return ShrincsStateful.Verify(statefulHash, StatefulRoot, height, index, digest, signature.Slice(headerSize));
+ 		}
+ 
+-		internal static int LeafIndexSize(int depth) => (Math.Min(depth, 64) + 7) / 8;
++		internal static int LeafIndexSize(int depth, bool bip363 = false) => (Math.Min(depth, bip363 ? 32 : 64) + 7) / 8;
+ 		internal static int StatefulBodySize(int depth) => ShrincsStateful.WotsSignatureSize + depth * ElementSize;
+ 
+ 		public bool Equals(ShrincsPublicKey? other) => other is not null && _bytes.AsSpan().SequenceEqual(other._bytes);
+diff --git a/NBitcoin/HashcoverSpendPath.cs b/NBitcoin/HashcoverSpendPath.cs
+index bfd9c60b730e93250f6a85f33bb067d0a98a89bc..b11d436831146743151427212bbdbc7ebcdd0516 100644
+--- a/NBitcoin/HashcoverSpendPath.cs
++++ b/NBitcoin/HashcoverSpendPath.cs
+@@ -78,12 +78,13 @@ namespace NBitcoin
+ 		public TaprootExecutionData CreateExecutionData(int inputIndex, TaprootSigHash sighash = TaprootSigHash.Default,
+ 			uint codeSeparatorPosition = uint.MaxValue)
+ 		{
+-			if (Leaf.Version != TapLeafVersion.C0)
+-				throw new InvalidOperationException("Tapscript signing requires a 0xc0 leaf.");
++			if (Leaf.Version is not (TapLeafVersion.C0 or TapLeafVersion.C2))
++				throw new InvalidOperationException("Tapscript signing requires a 0xc0 or 0xc2 leaf.");
+ 			if ((uint)sighash > byte.MaxValue)
+ 				throw new ArgumentOutOfRangeException(nameof(sighash));
+ 			var data = new TaprootExecutionData(inputIndex, Leaf.LeafHash)
+ 			{
++				TapscriptC2 = Leaf.Version == TapLeafVersion.C2,
+ 				SigHash = sighash,
+ 				CodeseparatorPosition = codeSeparatorPosition,
+ 			};
+diff --git a/NBitcoin/Policy/HashcoverWitnessPolicy.cs b/NBitcoin/Policy/HashcoverWitnessPolicy.cs
+index 2429a6df626056aaa56fc16377c0b449552783bc..53c78cf16e6a53ca22374a5aadcde1a0ee2cfac1 100644
+--- a/NBitcoin/Policy/HashcoverWitnessPolicy.cs
++++ b/NBitcoin/Policy/HashcoverWitnessPolicy.cs
+@@ -25,7 +25,7 @@ namespace NBitcoin.Policy
+ 		{
+ 			if ((profile & ScriptVerify.Witness) == 0)
+ 				return false;
+-			const ScriptVerify taprootTypes = ScriptVerify.CheckShrincs | ScriptVerify.P521;
++			const ScriptVerify taprootTypes = ScriptVerify.CheckShrincs | ScriptVerify.P521 | ScriptVerify.TapscriptC2;
+ 			return ((profile & ScriptVerify.P2MR) != 0 && PayToP2MRTemplate.Instance.CheckScriptPubKey(scriptPubKey)) ||
+ 				((profile & ScriptVerify.Taproot) != 0 && (profile & taprootTypes) != 0 &&
+ 				 PayToTaprootTemplate.Instance.CheckScriptPubKey(scriptPubKey));
+@@ -47,14 +47,17 @@ namespace NBitcoin.Policy
+ 				return "Empty script path control block";
+ 			if (control[0] == TAPROOT_LEAF_ANNEX && (!p2mr || witness.PushCount >= 3))
+ 				return "Witness annexes are nonstandard";
++			var version = (TapLeafVersion)(control[0] & TAPROOT_LEAF_MASK);
++			bool c2 = version == TapLeafVersion.C2 && (profile & ScriptVerify.TapscriptC2) != 0;
++			if (!c2 && version != TapLeafVersion.C0)
++				return "Nonstandard leaf version";
+ 			if (p2mr)
+ 			{
+-				if (!P2MRControlBlock.TryParse(control, out var proof) || proof.LeafVersion != TapLeafVersion.C0)
++				if (!P2MRControlBlock.TryParse(control, out _))
+ 					return "Nonstandard P2MR control block or leaf version";
+ 			}
+ 			else if (control.Length < TAPROOT_CONTROL_BASE_SIZE || control.Length > TAPROOT_CONTROL_MAX_SIZE ||
+-				(control.Length - TAPROOT_CONTROL_BASE_SIZE) % TAPROOT_CONTROL_NODE_SIZE != 0 ||
+-				(control[0] & TAPROOT_LEAF_MASK) != TAPROOT_LEAF_TAPSCRIPT)
++				(control.Length - TAPROOT_CONTROL_BASE_SIZE) % TAPROOT_CONTROL_NODE_SIZE != 0)
+ 			{
+ 				return "Nonstandard Taproot control block or leaf version";
+ 			}
+@@ -84,7 +87,7 @@ namespace NBitcoin.Policy
+ 				(ScriptVerify.CheckShrincs | ScriptVerify.P521);
+ 			bool relaxShrincs = hasShrincs &&
+ 				((profile & relaxedShrincsRelay) == relaxedShrincsRelay || hashstone);
+-			if (relaxShrincs)
++			if (c2 || relaxShrincs)
+ 				limit = ShrincsPublicKey.StatelessSignatureSize + 1;
+ 			else if (hasP521 && (profile & ScriptVerify.P521) != 0)
+ 				limit = P521PublicKey.SignatureSize + 1;
+diff --git a/NBitcoin/Policy/StandardTransactionPolicy.cs b/NBitcoin/Policy/StandardTransactionPolicy.cs
+index 6393c9b3d27d768faf7566305755337089528e10..aa1243e618a20ba539e01eb6f07542453b4f96bf 100644
+--- a/NBitcoin/Policy/StandardTransactionPolicy.cs
++++ b/NBitcoin/Policy/StandardTransactionPolicy.cs
+@@ -71,7 +71,8 @@ namespace NBitcoin.Policy
+ #if HAS_SPAN
+ 			var profile = validator.ScriptVerify;
+ 			bool hashcover = profile.HasFlag(NBitcoin.ScriptVerify.Witness | NBitcoin.ScriptVerify.P2MR);
+-			bool checkShrincs = profile.HasFlag(NBitcoin.ScriptVerify.Witness | NBitcoin.ScriptVerify.Taproot | NBitcoin.ScriptVerify.CheckShrincs);
++			bool checkShrincs = profile.HasFlag(NBitcoin.ScriptVerify.Witness | NBitcoin.ScriptVerify.Taproot) &&
++				(profile & (NBitcoin.ScriptVerify.CheckShrincs | NBitcoin.ScriptVerify.TapscriptC2)) != 0;
+ #endif
+ 			foreach (var input in validator.Transaction.Inputs.AsIndexedInputs())
+ 			{
+diff --git a/NBitcoin/Script.cs b/NBitcoin/Script.cs
+index 4976babfecf13d63d563a3af5c946db55354ae3e..f9c797146edf60889ef607b70cc2036692a94a1d 100644
+--- a/NBitcoin/Script.cs
++++ b/NBitcoin/Script.cs
+@@ -144,10 +144,13 @@ namespace NBitcoin
+ 		P2MR = (1U << 21),
+ 		/// <summary>Enable the proposed CHECKSHRINCS opcodes in 0xc0 tapscript.</summary>
+ 		CheckShrincs = (1U << 22),
+-		/// <summary>Use the large witness element rules deployed on SHRINCSnet for CHECKSHRINCS scripts.</summary>
++		/// <summary>Use the large witness element rules of the retired CHECKSHRINCS signet.</summary>
+ 		RestrictLargeTapscriptElements = (1U << 23),
+ 		/// <summary>Validate 66-byte P-521 packed66 keys in BIP 342 signature opcodes.</summary>
+ 		P521 = (1U << 24),
++		TapscriptC2 = (1U << 25),
++		/// <summary>Charge 250/1000 for SHRINCS under the later C2 draft, instead of the signet's 160/750.</summary>
++		TapscriptC2DraftWeights = (1U << 26),
+ 
+ 		/// <summary>
+ 		/// Mandatory script verification flags that all new blocks must comply with for
+@@ -187,10 +190,12 @@ namespace NBitcoin
+ 
+ 		/// <summary>Standard verification with the Hashcover P2MR and CHECKSHRINCS drafts.</summary>
+ 		Hashcover = Standard | P2MR | CheckShrincs,
+-		/// <summary>Standard verification with the Hashstone P2MR, CHECKSHRINCS, and P-521 drafts.</summary>
++		/// <summary>Original 0xc0 Hashstone prototype with CHECKSHRINCS and P-521.</summary>
+ 		Hashstone = Hashcover | P521,
+-		/// <summary>Standard verification for Hashcover script paths on SHRINCSnet.</summary>
++		/// <summary>Verification for the retired Hashcover signet.</summary>
+ 		ShrincsnetHashcover = Hashcover | RestrictLargeTapscriptElements,
++		/// <summary>Standard verification for the restarted P2MR and 0xc2 signet.</summary>
++		ShrincsnetHashstone = Standard | P2MR | TapscriptC2,
+ 
+ 
+ 		/// <summary>
+diff --git a/NBitcoin/ScriptEvaluationContext.cs b/NBitcoin/ScriptEvaluationContext.cs
+index 19dd1f2e570bda81bfecf00e269b7b64ee1b22c5..71062009e599a77bc21188ffd5808921b756a501 100644
+--- a/NBitcoin/ScriptEvaluationContext.cs
++++ b/NBitcoin/ScriptEvaluationContext.cs
+@@ -161,7 +161,7 @@ namespace NBitcoin
+ 
+ 		internal bool CheckShrincsSignature(byte[] signature, byte[] publicKey, ExecutionData executionData, out ScriptError error)
+ 		{
+-			if (!ShrincsTransactionSignature.TryParse(signature, out var parsed, out error))
++			if (!ShrincsTransactionSignature.TryParse(signature, out var parsed, out error, executionData.TapscriptC2))
+ 				return false;
+ 			if (RequiredTaprootSigHash is TaprootSigHash required && parsed.SigHash != required)
+ 			{
+@@ -181,6 +181,7 @@ namespace NBitcoin
+ 			}
+ 			var data = new TaprootExecutionData(Index, executionData.TapleafHash)
+ 			{
++				TapscriptC2 = executionData.TapscriptC2,
+ 				AnnexHash = executionData.AnnexHash,
+ 				CodeseparatorPosition = executionData.CodeseparatorPosition
+ 			};
+@@ -328,6 +329,7 @@ namespace NBitcoin
+ 		public uint256 TapleafHash { get; internal set; }
+ 		public uint CodeseparatorPosition { get; set; } = 0xffffffff;
+ 		public long ValidationWeightLeft { get; set; }
++		internal bool TapscriptC2 { get; set; }
+ 	}
+ 	public class ScriptEvaluationContext
+ 	{
+@@ -771,7 +773,7 @@ namespace NBitcoin
+ 				if (!this.ScriptVerify.HasFlag(ScriptVerify.Taproot))
+ 					return SetSuccess(ScriptError.OK);
+ 				if (stack.Count == 0) return SetError(ScriptError.WitnessProgramEmpty);
+-				if ((ScriptVerify & (ScriptVerify.CheckShrincs | ScriptVerify.P521)) != 0)
++				if ((ScriptVerify & (ScriptVerify.CheckShrincs | ScriptVerify.P521 | ScriptVerify.TapscriptC2)) != 0)
+ 					checker.PrecomputeSingleSpentOutput();
+ 				if (stack.Count >= 2 && stack.First() is byte[] b && b.Length > 0 && b[0] == ANNEX_TAG)
+ 				{
+@@ -806,9 +808,8 @@ namespace NBitcoin
+ 					{
+ 						return SetError(ScriptError.WitnessProgramMissmatch);
+ 					}
+-					if ((control[0] & TAPROOT_LEAF_MASK) == TAPROOT_LEAF_TAPSCRIPT)
++					if (IsTapscript((TapLeafVersion)(control[0] & TAPROOT_LEAF_MASK)))
+ 					{
+-						// Tapscript (leaf version 0xc0)
+ 						ExecutionData.ValidationWeightLeft = witness.GetSerializedSize() + VALIDATION_WEIGHT_OFFSET;
+ 						return ExecuteWitnessScript(stack, execScript, HashVersion.Tapscript, checker);
+ 					}
+@@ -846,6 +847,12 @@ namespace NBitcoin
+ 		}
+ 
+ #if HAS_SPAN
++		private bool IsTapscript(TapLeafVersion version)
++		{
++			ExecutionData.TapscriptC2 = version == TapLeafVersion.C2 && (ScriptVerify & ScriptVerify.TapscriptC2) != 0;
++			return version == TapLeafVersion.C0 || ExecutionData.TapscriptC2;
++		}
++
+ 		private bool VerifyP2MRWitness(WitScript witness, byte[] program, TransactionChecker checker, ContextStack<byte[]> stack)
+ 		{
+ 			if (stack.Count == 0)
+@@ -870,7 +877,7 @@ namespace NBitcoin
+ 			ExecutionData.TapleafHash = leaf.LeafHash;
+ 			if (!proof.VerifyCommitment(leaf, new uint256(program)))
+ 				return SetError(ScriptError.WitnessProgramMissmatch);
+-			if ((byte)proof.LeafVersion != TAPROOT_LEAF_TAPSCRIPT)
++			if (!IsTapscript(proof.LeafVersion))
+ 				return (ScriptVerify & ScriptVerify.DiscourageUpgradableTaprootVersion) == 0
+ 					? SetSuccess(ScriptError.OK) : SetError(ScriptError.DiscourageUpgradableTaprootVersion);
+ 			checker.PrecomputeSingleSpentOutput();
+@@ -953,7 +960,7 @@ namespace NBitcoin
+ 		private bool ExecuteWitnessScript(ContextStack<byte[]> stack, Script scriptPubKey, HashVersion sigversion, TransactionChecker checker)
+ 		{
+ 			var ctx = this.Clone();
+-			bool hashcover = (ScriptVerify & (ScriptVerify.CheckShrincs | ScriptVerify.P2MR)) != 0;
++			bool hashcover = ExecutionData.TapscriptC2 || (ScriptVerify & (ScriptVerify.CheckShrincs | ScriptVerify.P2MR)) != 0;
+ 			bool hasShrincsOp = false;
+ 			ctx.Stack.Clear();
+ 			foreach (var item in stack.Reverse())
+@@ -968,7 +975,7 @@ namespace NBitcoin
+ 					if (hashcover && op.IsInvalid && opcode <= OpcodeType.OP_PUSHDATA4)
+ 						return SetError(ScriptError.BadOpCode);
+ #if HAS_SPAN
+-					if ((ScriptVerify & ScriptVerify.CheckShrincs) != 0 && IsCheckShrincs(opcode))
++					if (!ExecutionData.TapscriptC2 && (ScriptVerify & ScriptVerify.CheckShrincs) != 0 && IsCheckShrincs(opcode))
+ 					{
+ 						hasShrincsOp = true;
+ 						continue;
+@@ -989,7 +996,7 @@ namespace NBitcoin
+ 			}
+ 
+ 			bool restrictLargeElements = hasShrincsOp && (ScriptVerify & ScriptVerify.RestrictLargeTapscriptElements) != 0;
+-			int pushLimit = hasShrincsOp && !restrictLargeElements ? MAX_SHRINCS_SCRIPT_ELEMENT_SIZE : MAX_SCRIPT_ELEMENT_SIZE;
++			int pushLimit = ExecutionData.TapscriptC2 || (hasShrincsOp && !restrictLargeElements) ? MAX_SHRINCS_SCRIPT_ELEMENT_SIZE : MAX_SCRIPT_ELEMENT_SIZE;
+ 			if (!restrictLargeElements)
+ 			{
+ 				foreach (var item in stack)
+@@ -2053,12 +2060,19 @@ namespace NBitcoin
+      *    the script execution fails when using non-empty invalid signature.
+      */
+ 			success = !(sig.Length is 0);
+-			bool p521 = (ScriptVerify & ScriptVerify.P521) != 0 && pubkey.Length == P521PublicKey.Size;
++			bool p521 = pubkey.Length == P521PublicKey.Size && (ExecutionData.TapscriptC2 || (ScriptVerify & ScriptVerify.P521) != 0);
++			bool shrincs = ExecutionData.TapscriptC2 && pubkey.Length == ShrincsPublicKey.Size;
+ 			if (success)
+ 			{
+ 				// Implement the sigops/witnesssize ratio test.
+ 				// Passing with an upgradable public key version is also counted.
+-				ExecutionData.ValidationWeightLeft -= p521 ? P521_VALIDATION_WEIGHT : VALIDATION_WEIGHT_PER_SIGOP_PASSED;
++				long weight = p521 ? P521_VALIDATION_WEIGHT : VALIDATION_WEIGHT_PER_SIGOP_PASSED;
++				if (shrincs)
++				{
++					bool draft = (ScriptVerify & ScriptVerify.TapscriptC2DraftWeights) != 0;
++					weight = sig[0] == ShrincsPublicKey.RootHeight ? (draft ? 1000 : 750) : (draft ? 250 : 160);
++				}
++				ExecutionData.ValidationWeightLeft -= weight;
+ 				if (ExecutionData.ValidationWeightLeft < 0)
+ 					return SetError(ScriptError.TapscriptValidationWeight);
+ 			}
+@@ -2070,6 +2084,11 @@ namespace NBitcoin
+ 				if (success && !checker.CheckSchnorrSignature(sig, pubkey, sigversion, ExecutionData, out var err))
+ 					return SetError(err);
+ 			}
++			else if (shrincs)
++			{
++				if (success && !checker.CheckShrincsSignature(sig, pubkey, ExecutionData, out var err))
++					return SetError(err);
++			}
+ 			else if (p521)
+ 			{
+ 				if (success && !checker.CheckP521Signature(sig, pubkey, ExecutionData, out var err))
+diff --git a/NBitcoin/ShrincsTransactionSignature.cs b/NBitcoin/ShrincsTransactionSignature.cs
+index 6a9beadcbb3e23cce8693ef50ee992a239aed7a0..a918471bc4e8e20ee5200e7d7d1a67ef17d740da 100644
+--- a/NBitcoin/ShrincsTransactionSignature.cs
++++ b/NBitcoin/ShrincsTransactionSignature.cs
+@@ -25,9 +25,36 @@ namespace NBitcoin
+ 		public bool IsStateless => _signature[0] == ShrincsPublicKey.RootHeight;
+ 		public int Length => _signature.Length + (SigHash == TaprootSigHash.Default ? 0 : 1);
+ 
+-		public static ShrincsTransactionSignature Parse(ReadOnlySpan<byte> bytes)
++		public (byte Height, ulong Index)? StatefulLeaf
+ 		{
+-			if (TryParse(bytes, out var signature))
++			get
++			{
++				if (IsStateless)
++					return null;
++				byte height = _signature[0];
++				int end = _signature.Length - ShrincsPublicKey.StatefulBodySize(ShrincsPublicKey.RootHeight - height);
++				ulong index = 0;
++				for (int i = ShrincsPublicKey.SignatureHeaderSize; i < end; i++)
++					index = (index << 8) | _signature[i];
++				return (height, index);
++			}
++		}
++
++		public static int StatefulSize(int depth, TapLeafVersion version)
++		{
++			if (depth < 1 || depth > ShrincsPublicKey.RootHeight)
++				throw new ArgumentOutOfRangeException(nameof(depth));
++			if (version is not (TapLeafVersion.C0 or TapLeafVersion.C2))
++				throw new ArgumentOutOfRangeException(nameof(version));
++			return ShrincsPublicKey.SignatureHeaderSize + ShrincsPublicKey.LeafIndexSize(depth, version == TapLeafVersion.C2) +
++				ShrincsPublicKey.StatefulBodySize(depth);
++		}
++
++		public static ShrincsTransactionSignature Parse(ReadOnlySpan<byte> bytes) => Parse(bytes, TapLeafVersion.C0);
++
++		public static ShrincsTransactionSignature Parse(ReadOnlySpan<byte> bytes, TapLeafVersion version)
++		{
++			if (TryParse(bytes, version, out var signature))
+ 				return signature;
+ 			throw new FormatException("Invalid SHRINCS transaction signature.");
+ 		}
+@@ -35,8 +62,16 @@ namespace NBitcoin
+ 		public static bool TryParse(ReadOnlySpan<byte> bytes, [NotNullWhen(true)] out ShrincsTransactionSignature? result)
+ 			=> TryParse(bytes, out result, out _);
+ 
++		public static bool TryParse(ReadOnlySpan<byte> bytes, TapLeafVersion version,
++			[NotNullWhen(true)] out ShrincsTransactionSignature? result)
++		{
++			result = null;
++			return version is TapLeafVersion.C0 or TapLeafVersion.C2 &&
++				TryParse(bytes, out result, out _, version == TapLeafVersion.C2);
++		}
++
+ 		internal static bool TryParse(ReadOnlySpan<byte> bytes, [NotNullWhen(true)] out ShrincsTransactionSignature? result,
+-			out ScriptError error)
++			out ScriptError error, bool bip363 = false)
+ 		{
+ 			result = null;
+ 			error = ScriptError.ShrincsSigSize;
+@@ -45,7 +80,7 @@ namespace NBitcoin
+ 
+ 			int depth = ShrincsPublicKey.RootHeight - bytes[0];
+ 			int length = depth == 0 ? ShrincsPublicKey.StatelessSignatureSize :
+-				ShrincsPublicKey.SignatureHeaderSize + ShrincsPublicKey.LeafIndexSize(depth) + ShrincsPublicKey.StatefulBodySize(depth);
++				StatefulSize(depth, bip363 ? TapLeafVersion.C2 : TapLeafVersion.C0);
+ 			if (bytes.Length != length && bytes.Length != length + 1)
+ 				return false;
+ 
+@@ -100,7 +135,7 @@ namespace NBitcoin
+ 			Span<byte> randomness = stackalloc byte[randomized ? ShrincsPublicKey.ElementSize : 0];
+ 			if (randomized)
+ 				RandomNumberGenerator.Fill(randomness);
+-			return new ShrincsTransactionSignature(key.Sign(hash, Context, randomness, state), hashType);
++			return new ShrincsTransactionSignature(key.Sign(hash, Context, randomness, state, executionData.TapscriptC2), hashType);
+ 		}
+ 
+ 		/// <summary>Verifies against the signature's encoded sighash using the supplied input and leaf data.</summary>
+@@ -119,7 +154,7 @@ namespace NBitcoin
+ 
+ 			Span<byte> hash = stackalloc byte[32];
+ 			GetSignatureHash(transaction, prevouts, executionData, SigHash).ToBytes(hash);
+-			return key.Verify(hash, _signature, Context);
++			return key.Verify(hash, _signature, Context, executionData.TapscriptC2);
+ 		}
+ 
+ 		private static uint256 GetSignatureHash(Transaction transaction, PrecomputedTransactionData prevouts,
+diff --git a/NBitcoin/TapScript.cs b/NBitcoin/TapScript.cs
+index 206b4f20731785678af4579c6286eb185377ab2c..5b88dc83098f83a83ed6d252f7ddcb36a7313e33 100644
+--- a/NBitcoin/TapScript.cs
++++ b/NBitcoin/TapScript.cs
+@@ -13,6 +13,7 @@ namespace NBitcoin
+ 	public enum TapLeafVersion : byte
+ 	{
+ 		C0 = 0xC0,
++		C2 = 0xC2,
+ 	}
+ 	public class TapScript
+ 	{
+diff --git a/NBitcoin/TaprootExecutionData.cs b/NBitcoin/TaprootExecutionData.cs
+index fe7ce2c060cbf65edb8f7d7a51911796379bb0b0..084cc0c382b69ede2c3718b70b656babb840302b 100644
+--- a/NBitcoin/TaprootExecutionData.cs
++++ b/NBitcoin/TaprootExecutionData.cs
+@@ -48,6 +48,7 @@ namespace NBitcoin
+ 		public uint256? TapleafHash { get; }
+ 		/// <summary>The key version committed by a tapscript signature hash.</summary>
+ 		public byte KeyVersion { get; set; }
++		public bool TapscriptC2 { get; set; }
+ 		public uint CodeseparatorPosition { get; set; } = 0xffffffff;
+ 	}
+ }

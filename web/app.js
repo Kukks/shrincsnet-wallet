@@ -12,15 +12,9 @@ const dialog = byId('wallet-dialog');
 const content = byId('dialog-content');
 const close = dialog.querySelector('.close');
 const sats = value => new Intl.NumberFormat().format(value);
-const recoveryProfileActions = {
-  v4: 'Open policy wallet (v4)',
-  v3: 'Open legacy v3 wallet',
-  v2: 'Open legacy v2 wallet',
-  v1: 'Open legacy v1 wallet'
-};
 let saved = null;
 let unlocked = false;
-let profile;
+let showingWallet = false;
 let state = null;
 let firstReceiveAddress;
 let firstWatch;
@@ -38,8 +32,6 @@ let stopWatching;
 let updateReceive;
 let updateFaucet;
 let updatePaymentControls;
-const registryProfile = () => wallet.isRegistry() || ["v4", "v5", "v6", "v7"].includes(profile);
-const activePolicyLabel = () => wallet.policyLabel(wallet.activePolicy() ?? profile);
 
 function el(tag, text = '', className = '') {
   const node = document.createElement(tag);
@@ -104,7 +96,7 @@ function lockedView() {
   lastSyncAt = undefined;
   paymentOpen = false;
   unlocked = false;
-  profile = undefined;
+  showingWallet = false;
   state = null;
   firstReceiveAddress = undefined;
   firstWatch = firstPayment = syncProgress = undefined;
@@ -112,7 +104,6 @@ function lockedView() {
   byId('welcome').hidden = false;
   byId('dashboard').hidden = true;
   byId('open-settings').hidden = !saved;
-  byId('open-policy').hidden = true;
   byId('create').hidden = saved;
   byId('restore').hidden = saved;
   byId('unlock').hidden = saved !== 'demo' && saved !== 'password';
@@ -125,37 +116,31 @@ function lockedView() {
   byId('refresh').disabled = false;
 }
 
-function showDashboard(active) {
-  profile = active;
-  const policy = wallet.policyRegistry().find(item => item.id === active);
+function showDashboard() {
+  showingWallet = true;
   byId('welcome').hidden = true;
   byId('dashboard').hidden = false;
-  byId('wallet-profile').textContent = wallet.policyLabel(profile);
-  byId('canopy-tree-description').textContent = policy?.summary
-    ? `${policy.title} · ${policy.summary}`
-    : 'Hashcover · Either leaf can spend this output.';
+  byId('wallet-profile').textContent = 'Hashstone · P2MR';
   byId('session-reminder').hidden = saved;
   byId('open-settings').hidden = false;
-  byId('open-policy').hidden = !wallet.isRegistry();
 }
 
 function showPreview(snapshot, release) {
   saved = snapshot.saved;
-  showDashboard(snapshot.policy ?? snapshot.profile);
+  showDashboard();
   renderSnapshot(snapshot);
   if (dialog.open) dialog.close();
   release?.();
 }
 
 function dashboard() {
-  const active = wallet.activePolicy();
   const snapshot = wallet.cachedSnapshot();
-  if (profile !== active || state?.cached && state.id !== snapshot?.id) {
-    if (profile) lockedView();
+  if (!showingWallet || state?.cached && state.id !== snapshot?.id) {
+    if (showingWallet) lockedView();
     if (dialog.open) dialog.close();
   }
   unlocked = true;
-  showDashboard(active);
+  showDashboard();
   if (dialog.open && byId('dialog-title').textContent === 'Wallet settings') settingsDialog();
   if (snapshot) renderSnapshot(snapshot);
   refresh();
@@ -165,7 +150,6 @@ function dashboard() {
 function showOpenedWallet(result) {
   saved = result.saved;
   dashboard();
-  if (result.profileWarning) notice(result.profileWarning, true);
 }
 
 function activeReceiveAddress() {
@@ -255,18 +239,13 @@ function restoreDialog() {
   const form = el('form');
   const words = document.createElement('textarea');
   Object.assign(words, {required: true, autocomplete: 'off', spellcheck: false, autocapitalize: 'none', rows: 4});
-  const profile = document.createElement('select');
-  for (const version of ['v4', 'v3', 'v2', 'v1']) profile.add(new Option(wallet.walletProfiles[version], version));
-  const hint = el('p', 'Choose the recovery profile from your backup. The v4 policy wallet scans v4–v7 branches from the same seed, so old coins stay discoverable after policy rotation. Backups before Canopy v2 use v1.', 'fine');
-  hint.id = 'restore-profile-hint';
-  profile.setAttribute('aria-describedby', hint.id);
-  form.append(field('Wallet profile', profile), hint, field('Your 12 recovery words', words));
+  form.append(field('Your 12 recovery words', words));
   submit(form, 'Restore wallet', async () => {
-    const result = await wallet.restore(words.value.toLowerCase(), profile.value);
+    const result = await wallet.restore(words.value.toLowerCase());
     words.value = '';
     showOpenedWallet(result);
   }, 'Restoring…');
-  modal('Restore a test wallet', el('p', 'Enter your Canopy test phrase. Never enter a real wallet phrase.'), form);
+  modal('Restore a test wallet', el('p', 'Use only Canopy test words. These open Hashstone addresses on the restarted signet. Old-chain balances did not carry over.'), form);
 }
 
 function unlockDialog() {
@@ -289,7 +268,7 @@ async function reopenWallet(open, release) {
     });
     if (attempt === generation) showOpenedWallet(result);
   } catch (error) {
-    if (attempt === generation && profile && !unlocked) {
+    if (attempt === generation && showingWallet && !unlocked) {
       if (dialog.open) dialog.close();
       lockedView();
     }
@@ -682,7 +661,7 @@ function receiveDialog() {
     else faucet.removeAttribute('href');
     status.textContent = '';
   }
-  box.append(qr, el('p', 'Receiving policy · ' + activePolicyLabel(), 'fine'), address,
+  box.append(qr, el('p', 'Hashstone · Fresh P2MR address', 'fine'), address,
     actions(copy, next), faucet, status, payment);
   update(current);
   modal('Receive test coins', box);
@@ -692,8 +671,6 @@ function receiveDialog() {
 
 function sendDialog(initial = {}) {
   const form = el('form');
-  const registry = registryProfile();
-  const legacyProfile = wallet.activeProfile();
   const defaultSelection = coinSelection();
   let selectedOutpoints = Object.hasOwn(initial, 'selectedOutpoints') ? initial.selectedOutpoints : defaultSelection.selectedOutpoints;
   const destination = input('text', {required: true, value: initial.address ?? '', placeholder: 'tb1…', autocomplete: 'off', spellcheck: false, autocapitalize: 'none'});
@@ -709,21 +686,20 @@ function sendDialog(initial = {}) {
   pendingField.className = 'check';
   pendingField.hidden = !state?.mempoolSpendable;
   const mode = document.createElement('select');
-  if (registry) {
-    mode.add(new Option('High assurance · best hybrid per coin', 'hybrid'));
-    mode.add(new Option('Schnorr only (v4 inputs)', 'schnorr'));
-    mode.add(new Option('P-521 + SHRINCS', 'p521-shrincs'));
-    mode.add(new Option('Schnorr + SHRINCS', 'schnorr-shrincs'));
-    mode.value = initial.mode ?? 'hybrid';
-  } else if (legacyProfile === 'v3') {
-    mode.add(new Option('Schnorr only', 'schnorr'));
-    mode.add(new Option('Schnorr + SHRINCS', 'hybrid'));
-    mode.value = initial.mode ?? 'hybrid';
-  } else {
-    mode.add(new Option('Schnorr', 'schnorr'));
-    mode.add(new Option('SHRINCS (larger signature)', 'shrincs'));
-    mode.value = initial.mode ?? 'schnorr';
+  for (const [value, label] of Object.entries(wallet.spendModeNames)) mode.add(new Option(label, value));
+  mode.value = initial.mode ?? 'schnorr-p521-shrincs';
+  const compact = input('checkbox', { checked: initial.stateful ?? false });
+  const external = el('label', '', 'check');
+  external.append(compact, document.createTextNode('Use a stateful SHRINCS signer (PSBT)'));
+  const compactHint = el('p', 'Requires an enrolled Canopy offline signer or another signer with protected state. If you only have the recovery words, leave this off to sign locally.', 'fine');
+  function showSigningOptions() {
+    external.hidden = !mode.value.includes('shrincs');
+    if (external.hidden) compact.checked = false;
+    compactHint.hidden = !compact.checked;
   }
+  mode.addEventListener('change', showSigningOptions);
+  compact.addEventListener('change', showSigningOptions);
+  showSigningOptions();
   const selectionField = el('div', '', 'coin-send-field');
   const selectionLabel = el('span');
   const choose = button('Choose outputs', () => coinPicker({
@@ -748,19 +724,15 @@ function sendDialog(initial = {}) {
   max.addEventListener('change', () => { amount.disabled = max.checked; });
   amount.disabled = max.checked;
   form.append(field('Recipient address', destination), field('Amount in sats', amount), maxField,
-    selectionField, pendingField, field('Fee rate in sat/vB', rate), field('Signing method', mode));
+    selectionField, pendingField, field('Fee rate in sat/vB', rate), field('Signing method', mode), external, compactHint);
   const review = submit(form, 'Review transaction', async () => {
     const entered = destination.value.trim();
     const address = entered === entered.toUpperCase() ? entered.toLowerCase() : entered;
     const values = { address, amount: max.checked ? 0 : amount.valueAsNumber, rate: rate.valueAsNumber,
-      mode: mode.value, includeUnconfirmed: pending.checked, selectedOutpoints };
+      mode: mode.value, stateful: compact.checked, includeUnconfirmed: pending.checked, selectedOutpoints };
     reviewDialog(values, await wallet.quote(values));
   }, 'Estimating fees…');
-  const signingHint = registry
-    ? `High assurance picks each input's policy-specific hybrid path, so old coins and newer high-assurance coins can be spent together. Change returns to ${activePolicyLabel()}. P-521 paths need a Hashstone-enabled node to broadcast.`
-    : legacyProfile === 'v3'
-      ? 'The Schnorr path uses one signature. The hybrid path requires a separate Schnorr signature plus SHRINCS, so it costs more in fees.'
-      : 'Either signature can spend this input. SHRINCS signatures take more space and cost more in fees.';
+  const signingHint = 'Choose one signature or all three. Every address allows all four paths. The combined path uses separate keys and costs more in fees. Avoid leaving coins on an address after revealing a key.';
   modal('Send test coins', el('p', signingHint, 'fine'), form);
   showPaymentReadiness(form, review);
   const updateReadiness = updatePaymentControls;
@@ -771,39 +743,16 @@ function sendDialog(initial = {}) {
   };
 }
 
-function spendingPathSummary(quote) {
-  const items = quote.inputSpending ?? [];
-  if (!items.length) return;
-  const counts = new Map();
-  for (const item of items) {
-    const label = item.pathName === 'Schnorr' ? 'Schnorr only' : item.pathName;
-    counts.set(label, (counts.get(label) ?? 0) + 1);
-  }
-  if (counts.size === 1) return counts.keys().next().value;
-  return [...counts].map(([label, count]) => count + '× ' + label).join(' · ');
-}
-
 function reviewDialog(values, quote) {
   const details = el('dl', '', 'review');
-  const legacyProfile = wallet.activeProfile();
-  const summary = spendingPathSummary(quote);
-  const signing = summary
-    ? ['Signing path', summary]
-    : legacyProfile === 'v3'
-      ? ['Signing path', values.mode === 'hybrid' ? 'Schnorr + SHRINCS' : 'Schnorr only']
-      : ['Signature', values.mode === 'shrincs' ? 'SHRINCS' : 'Schnorr'];
+  const signing = ['Signing path', wallet.spendModeNames[values.mode]];
   for (const [label, value] of [
     ['Payment', `${sats(quote.amount)} sats`], ['Fee', `${sats(quote.fee)} sats`],
     ['Inputs value', `${sats(quote.total)} sats`], ['Change', `${sats(quote.change)} sats`],
-    ['Transaction size', `${sats(quote.vsize)} vB`], ['Inputs', sats(quote.inputs)], signing
+    [values.stateful ? 'Maximum size' : 'Transaction size', `${sats(quote.vsize)} vB`], ['Inputs', sats(quote.inputs)], signing
   ]) {
     const row = el('div');
     row.append(el('dt', label), el('dd', value));
-    details.append(row);
-  }
-  if (registryProfile() && quote.changePolicy) {
-    const row = el('div');
-    row.append(el('dt', 'Change policy'), el('dd', wallet.policyLabel(quote.changePolicy)));
     details.append(row);
   }
   const debit = el('div');
@@ -813,6 +762,10 @@ function reviewDialog(values, quote) {
     signedDialog(await wallet.sign(), values, quote);
   }, 'Signing locally…'), 'primary');
   const body = el('div', '', 'fields');
+  if (values.stateful) {
+    body.append(el('p', 'Stateful SHRINCS · External signer', 'fine'),
+      el('p', 'The fee covers up to 1,031 signature bytes per input. A shorter signature keeps the fee fixed and raises the effective rate. Check the final size before broadcasting.', 'fine'));
+  }
   if (quote.pendingInputs) {
     body.append(el('p', `This payment uses ${quote.pendingInputs} unconfirmed input${quote.pendingInputs === 1 ? '' : 's'}.`, 'coin-selection-warning'));
   }
@@ -824,24 +777,27 @@ function reviewDialog(values, quote) {
   psbtTools.append(el('summary', 'Partially signed transaction (PSBT)'),
     el('p', 'Only a signed PSBT that matches this reviewed payment and spending path can be imported. Exported files contain transaction and address information.', 'fine'));
   if ((quote.inputSpending ?? []).some(item => item.signatureSizes?.length > 1))
-    psbtTools.append(el('p', 'Each input requires both signatures for its reviewed hybrid path. Change returns to the active policy.', 'fine'));
-  psbtTools.append(actions(exportDraft, loadSigned));
-  const policyDetails = el('details', '', 'coin-review-ids');
-  if (quote.inputSpending?.length) {
-    policyDetails.append(el('summary', 'Input policies and paths (' + quote.inputSpending.length + ')'));
-    for (const item of quote.inputSpending)
-      policyDetails.append(el('code', `${item.policyName} · ${item.pathName}`));
+    psbtTools.append(el('p', 'Each input needs all three signatures for this path.', 'fine'));
+  psbtTools.open = values.stateful;
+  const exports = [exportDraft];
+  if (values.stateful) {
+    const bundle = button('Download Canopy request', () => task(bundle, async () => {
+      downloadText(await wallet.exportSigningRequest(), 'canopy-sign.json');
+    }, 'Checking funding…'), 'primary');
+    exports.unshift(bundle);
+    psbtTools.append(el('p', 'For the Canopy offline signer, download the request, review it on the signer and import its signed PSBT here. The request includes funding transactions and derivation indices. Keep it private.', 'fine'));
   }
+  psbtTools.append(actions(...exports, loadSigned));
   const inputs = el('details', '', 'coin-review-ids');
   inputs.append(el('summary', (values.selectedOutpoints ? 'Manually selected' : 'Automatically selected') +
     ' inputs (' + quote.selected.length + ')'));
   for (const {txid, vout} of quote.selected) inputs.append(el('code', txid + ':' + vout));
   body.append(el('div', values.address, 'address'), details,
-    ...(quote.inputSpending?.length ? [policyDetails] : []), inputs,
-    actions(button('Edit payment', () => sendDialog(values)), sign), psbtTools);
+    inputs,
+    actions(button('Edit payment', () => sendDialog(values)), ...(values.stateful ? [] : [sign])), psbtTools);
   paymentOpen = true;
   modal('Review transaction', body);
-  showPaymentReadiness(body, sign, exportDraft);
+  showPaymentReadiness(body, sign, ...exports, loadSigned);
 }
 
 function importPsbtDialog(values, quote) {
@@ -895,16 +851,10 @@ function signedDialog(signed, values, quote) {
     el('p', 'Broadcast to SHRINCSnet or download the signed transaction hex.'),
     el('p', 'Payment ' + sats(quote.amount) + ' sats. Total debit ' + sats(quote.amount + quote.fee) + ' sats.')
   );
-  const spending = quote.inputSpending ?? [];
-  const pathNames = [...new Set(spending.map(item => item.pathName))];
-  const hashstone = spending.some(item => item.pathName?.includes('P-521'));
-  if (spending.length) {
-    const message = pathNames.length > 1
-      ? 'Signed using mixed policy paths: ' + spendingPathSummary(quote) + '.'
-      : pathNames[0] === 'Schnorr' ? 'Signed via the Schnorr-only path.' : `Signed via the ${pathNames[0]} path.`;
-    body.append(el('p', message, 'fine'));
-    if (hashstone)
-      body.append(el('p', 'Broadcasting a Hashstone spend requires a node that supports the Hashstone P-521 draft.', 'fine'));
+  body.append(el('p', 'Signed with ' + wallet.spendModeNames[values.mode] + '.', 'fine'));
+  if (signed.stateful) {
+    body.append(el('p', 'Stateful SHRINCS · ' + sats(signed.vsize) + ' vB · ' + sats(quote.fee) +
+      ' sats fee · ' + (quote.fee / signed.vsize).toFixed(2) + ' sat/vB', 'fine'));
   }
   body.append(
     el('div', values.address, 'address'),
@@ -915,56 +865,9 @@ function signedDialog(signed, values, quote) {
   showPaymentReadiness(body, upload);
 }
 
-function policyDialog() {
-  if (!unlocked || !wallet.isRegistry()) return;
-  const current = wallet.activePolicy();
-  const list = el('div', '', 'policy-grid');
-  for (const policy of wallet.policyRegistry()) {
-    const card = el('article', '', 'policy-card');
-    if (policy.id === current) card.setAttribute('data-active', '');
-    const head = el('div', '', 'policy-card-head');
-    head.append(el('h3', wallet.policyLabel(policy.id)));
-    if (policy.id === current) head.append(el('span', 'Active', 'profile-label'));
-    card.append(head);
-    if (policy.summary) card.append(el('p', policy.summary, 'policy-summary'));
-    if (policy.description) card.append(el('p', policy.description, 'fine'));
-    if (policy.leaves?.length) {
-      const leaves = el('ul', '', 'policy-leaves');
-      for (const leaf of policy.leaves) leaves.append(el('li', leaf.name));
-      card.append(leaves);
-    }
-    if (policy.id !== current) {
-      const apply = button('Use for next receive & change', () => task(apply, async () => {
-        stopWatching?.();
-        stopWatching = undefined;
-        scanning = false;
-        finishWatch();
-        clearDiscovery();
-        syncError = undefined;
-        await wallet.rotatePolicy(policy.id);
-        profile = wallet.activePolicy();
-        const nextAddress = await wallet.receiveAddress().catch(() => undefined);
-        if (nextAddress) {
-          firstReceiveAddress = nextAddress;
-          if (state) state = { ...state, address: nextAddress, policy: profile };
-        }
-        showDashboard(profile);
-        dialog.close();
-        renderSync();
-        await refresh();
-        watchVisible();
-        notice('Next receive and change use ' + wallet.policyLabel(profile) + '. Existing coins keep their policies.');
-      }, 'Rotating…'), 'primary');
-      card.append(actions(apply));
-    }
-    list.append(card);
-  }
-  modal('Wallet policy', el('p', 'Rotation changes future receive and change addresses. Existing coins stay in the policy that created them, and recovery scans every policy branch from the same seed.'), list);
-}
-
 function settingsDialog() {
   const rows = [];
-  if (profile && !unlocked) {
+  if (showingWallet && !unlocked) {
     const status = el('p', 'Opening wallet settings…', 'fine');
     status.setAttribute('role', 'status');
     modal('Wallet settings', status);
@@ -972,12 +875,9 @@ function settingsDialog() {
   }
   if (unlocked) {
     const backup = button('Show recovery phrase', () => task(backup, async () => {
-      const registry = registryProfile();
       modal('Recovery phrase',
-        el('p', registry
-          ? 'Keep these words private. Restore with the Canopy policy wallet (v4); Canopy scans the policy branches from the same seed and discovers old coins.'
-          : 'Keep these words private and save the recovery profile with them. Both are needed to recover these addresses.'),
-        el('p', wallet.policyLabel(wallet.activePolicy()), 'profile-label'), phraseDetails(await wallet.backup()));
+        el('p', 'Keep these words private. They recover your Hashstone addresses on the restarted signet.'),
+        phraseDetails(await wallet.backup()));
     }));
     const lock = button(saved === 'password' ? 'Lock wallet' : 'Close wallet', () => task(lock, async () => {
       await wallet.lock();
@@ -985,33 +885,16 @@ function settingsDialog() {
       lockedView();
     }));
     const watch = button('Export watch-only descriptors', () => task(watch, async () => {
-      const registry = registryProfile();
-      const legacyProfile = wallet.activeProfile();
-      const perAddress = legacyProfile !== 'v1';
-      if (perAddress && !verified()) throw new Error('Wait for address discovery to finish before exporting the watched range.');
-      const descriptors = await wallet.watchDescriptors();
-      const filename = registry ? 'canopy-policy-watch-only.txt'
-        : legacyProfile === 'v3' ? 'canopy-v3-watch-only.txt' : 'canopy-watch-only.txt';
-      const text = registry ? descriptors.descriptors.map(item => item.descriptor).join('\n')
-        : descriptors.receiveDescriptor + '\n' + descriptors.changeDescriptor;
-      const save = button('Download descriptors', () => downloadText(text, filename), 'primary');
-      const description = registry
-        ? `The file contains ${sats(descriptors.count)} policy-specific descriptors for every watched address.`
-        : perAddress
-          ? `The file contains ${sats(descriptors.receiveCount)} receive and ${sats(descriptors.changeCount)} change descriptors, in that order. Each covers one address. Export again for later addresses.`
-          : 'The first line covers receive addresses. The second covers change. Compatible software can derive addresses using these public descriptors.';
-      const compatibility = registry || legacyProfile === 'v4'
-        ? 'Import with software that supports Hashstone P-521 descriptors and raw P2MR scripts. '
-        : legacyProfile === 'v3' ? 'Import with software that supports Canopy v3 hybrid descriptors. ' : '';
-      modal('Watch-only descriptors', el('p', description), el('p', compatibility + 'Share the file only with wallets you trust.', 'fine'), save);
+      if (!verified()) throw new Error('Wait for address discovery to finish before exporting the watched range.');
+      const { descriptors } = await wallet.watchDescriptors();
+      const text = descriptors.map(item => item.descriptor).join('\n');
+      const save = button('Download descriptors', () => downloadText(text, 'canopy-hashstone-watch-only.txt'), 'primary');
+      modal('Watch-only descriptors',
+        el('p', 'The file contains ' + sats(descriptors.length) + ' P2MR descriptors, one per watched address. Export again for later addresses.'),
+        el('p', 'Each entry lists leaf hashes and hides the six public keys. Anyone with the file can track these addresses. Use software that understands mr() and hidden() descriptors.', 'fine'), save);
     }));
-    if (registryProfile()) rows.push(button('Wallet policy', policyDialog));
     rows.push(backup, watch);
     if (saved !== 'password') rows.push(button('Set wallet password', saveDialog));
-    const currentRecovery = wallet.activeProfile();
-    for (const [target, label] of Object.entries(recoveryProfileActions)) {
-      if (target !== currentRecovery) rows.push(button(label, () => switchProfileDialog(target)));
-    }
     rows.push(lock);
   }
   const reset = button('Remove wallet from browser', () => {
@@ -1021,7 +904,7 @@ function settingsDialog() {
       dialog.close();
       lockedView();
     }), 'danger');
-    modal('Remove local wallet?', el('p', 'You’ll need your recovery phrase and recovery profile to open these addresses again. Policy rotation history is only a scan hint and does not affect recovery.'), actions(button('Cancel', settingsDialog), remove));
+    modal('Remove local wallet?', el('p', 'Save your 12 recovery words before removing this Hashstone wallet. You will need them to open these addresses again.'), actions(button('Cancel', settingsDialog), remove));
   }, 'danger');
   rows.push(reset);
   const storageInfo = saved === 'demo'
@@ -1031,55 +914,7 @@ function settingsDialog() {
       : unlocked
         ? 'This wallet is temporary. Save your recovery words before closing the wallet or refreshing the page.'
         : 'Use only test recovery words with Canopy.';
-  const heading = profile ? [
-    el('p', wallet.policyLabel(profile), 'profile-label'),
-    ...(unlocked && registryProfile() ? [el('p', 'Recovery profile · ' + wallet.walletProfiles[wallet.activeProfile()], 'fine')] : [])
-  ] : [];
-  modal('Wallet settings', ...heading, el('p', storageInfo, 'fine'), actions(...rows));
-}
-
-function switchProfileDialog(target) {
-  const title = target === 'v4' ? 'Open policy wallet (v4)' : 'Open Canopy ' + target;
-  const open = button(title, () => task(open, async release => {
-    let attempt = ++generation;
-    const previous = state;
-    const previousTime = lastSyncAt;
-    const previousRecovery = wallet.activeProfile();
-    stopWatching?.();
-    stopWatching = undefined;
-    scanning = false;
-    finishWatch();
-    clearDiscovery();
-    firstReceiveAddress = undefined;
-    renderSync();
-    try {
-      await wallet.switchProfile(target, snapshot => {
-        if (attempt !== generation) return;
-        lockedView();
-        attempt = generation;
-        showPreview(snapshot, release);
-      });
-    } catch (error) {
-      const restored = wallet.activeProfile();
-      if (restored !== previousRecovery || !restored) {
-        if (dialog.open) dialog.close();
-        lockedView();
-        if (restored) {
-          unlocked = true;
-          showDashboard(wallet.activePolicy() ?? restored);
-          if (previous) renderSnapshot({ ...previous, cached: true, cachedAt: previousTime });
-        }
-      }
-      if (restored) watchVisible(true);
-      throw error;
-    }
-    if (attempt === generation) dashboard();
-  }, 'Opening wallet…'), 'primary');
-  modal('Switch recovery wallet', el('p', wallet.walletProfiles[target], 'profile-label'),
-    el('p', target === 'v4'
-      ? 'This opens the Canopy policy wallet. It scans the v4–v7 branches from the same recovery words, so coins from every policy stay discoverable.'
-      : 'Legacy recovery wallets are separate address sets with separate wallet IDs. Your coins stay in the wallet that received them. To rotate policies in place, use the v4 policy wallet’s Policy control.'),
-    actions(button('Back to settings', settingsDialog), open));
+  modal('Wallet settings', el('p', storageInfo, 'fine'), actions(...rows));
 }
 
 close.addEventListener('click', () => {
@@ -1114,7 +949,6 @@ byId('unlock').addEventListener('click', () => {
 });
 byId('refresh').addEventListener('click', refresh);
 byId('open-faucet').addEventListener('click', faucetDialog);
-byId('open-policy').addEventListener('click', policyDialog);
 byId('open-settings').addEventListener('click', settingsDialog);
 for (const id of ['receive', 'guide-receive', 'send']) {
   byId(id).addEventListener('click', async () => {
@@ -1134,14 +968,14 @@ try {
   saved = initial.saved;
   if (initial.reopened) showOpenedWallet(initial);
   else {
-    if (profile && dialog.open) dialog.close();
+    if (showingWallet && dialog.open) dialog.close();
     lockedView();
   }
   if (initial.error) notice(errorMessage(initial.error), true);
   if (initial.storageUnavailable) byId('startup').textContent = 'Browser storage is unavailable. Test wallets will close when you reload.';
   for (const node of setupButtons) node.disabled = false;
 } catch (error) {
-  if (profile && !unlocked) {
+  if (showingWallet && !unlocked) {
     if (dialog.open) dialog.close();
     lockedView();
   }

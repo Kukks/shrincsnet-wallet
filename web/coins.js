@@ -1,8 +1,6 @@
 const sats = new Intl.NumberFormat();
 const outpoint = coin => coin.txid + ':' + coin.vout;
-const policyLabels = { v1: 'v1', v2: 'Per-address', v3: 'Hybrid', v4: 'Everyday', v5: 'No-secp', v6: 'Dual-hybrid', v7: 'No-NIST' };
-const path = coin => (coin.policy ? (policyLabels[coin.policy] ?? coin.policy) + ' · ' : '') +
-  (coin.branch === 0 ? 'Receive' : 'Change') + ' / ' + coin.index;
+const path = coin => (coin.branch === 0 ? 'Receive' : 'Change') + ' / ' + coin.index;
 const money = amount => sats.format(amount) + ' sats';
 const card = document.getElementById('coin-control');
 card?.classList.add('coin-card');
@@ -107,7 +105,7 @@ export function renderCoinControl(snapshot) {
   const next = new Map((snapshot.coins ?? []).map(coin => [outpoint(coin), coin]));
   if (next.size === coins.size && [...next].every(([id, coin]) => {
     const previous = coins.get(id);
-    return previous?.value === coin.value && previous.confirmed === coin.confirmed && previous.policy === coin.policy;
+    return previous?.value === coin.value && previous.confirmed === coin.confirmed && previous.branch === coin.branch && previous.index === coin.index;
   })) return;
   coins = next;
   paintCard();

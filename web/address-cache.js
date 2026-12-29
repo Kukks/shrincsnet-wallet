@@ -1,20 +1,13 @@
-const prefix = "shrincsnet-wallet/address-cache/";
+const prefix = "canopy/792cf696/address-cache/";
 const encoder = new TextEncoder();
-const salts = Object.freeze({
-  v2: encoder.encode("Canopy v2 address cache"),
-  v3: encoder.encode("Canopy v3 address cache"),
-  v4: encoder.encode("Canopy v4 address cache"),
-  "v4-v5": encoder.encode("Canopy v5 No-secp address cache"),
-  "v4-v6": encoder.encode("Canopy v6 dual-hybrid address cache"),
-  "v4-v7": encoder.encode("Canopy v7 No-NIST address cache")
-});
-const entrySizes = Object.freeze({ v2: 48, v3: 48, v4: 48 + 66, "v4-v5": 48 + 66, "v4-v6": 48 + 66, "v4-v7": 48 });
+const salt = encoder.encode("Canopy Hashstone 792cf696 address cache");
+const entrySize = 2 * (48 + 66);
 const ivSize = 12;
 const gcmTagSize = 16;
 const maxAddresses = 500;
 
-function scope(recordId, profile) {
-  return prefix + profile + "/" + encodeURIComponent(recordId) + "/";
+function scope(recordId) {
+  return prefix + encodeURIComponent(recordId) + "/";
 }
 
 function decode(text, expectedSize) {
@@ -40,16 +33,15 @@ async function deriveKey(words, walletId, salt) {
   }
 }
 
-export function createAddressCache(words, walletId, recordId, profile) {
-  if (!Object.hasOwn(salts, profile)) throw new Error("Unsupported address cache profile.");
-  const namespace = scope(recordId, profile);
-  let key = deriveKey(words, walletId, salts[profile]).catch(() => undefined);
+export function createAddressCache(words, walletId, recordId) {
+  const namespace = scope(recordId);
+  let key = deriveKey(words, walletId, salt).catch(() => undefined);
   const entry = (branch, start, count) => {
     if ((branch !== 0 && branch !== 1) || !Number.isSafeInteger(start) || start < 0 ||
         !Number.isSafeInteger(count) || count < 1 || start + count > maxAddresses) return;
     const name = namespace + branch + "/" + start;
     const additionalData = encoder.encode(name + "/" + count + "/" + walletId);
-    return { name, additionalData, size: count * entrySizes[profile] + 32 };
+    return { name, additionalData, size: count * entrySize + 32 };
   };
   return {
     async read(branch, start, count) {
@@ -96,10 +88,10 @@ export function createAddressCache(words, walletId, recordId, profile) {
 export function clearAddressCache(recordId) {
   if (!recordId) return;
   try {
-    const namespaces = Object.keys(salts).map(profile => scope(recordId, profile));
+    const namespace = scope(recordId);
     for (let i = localStorage.length - 1; i >= 0; i--) {
       const name = localStorage.key(i);
-      if (namespaces.some(namespace => name?.startsWith(namespace))) localStorage.removeItem(name);
+      if (name?.startsWith(namespace)) localStorage.removeItem(name);
     }
   } catch {
     // Retired vault IDs are never reused for saved address batches.

@@ -1,9 +1,9 @@
 import { decryptWallet, encryptWallet } from "./vault.js";
 
-const database = "shrincsnet-wallet";
+const database = "canopy-792cf696";
 const storeName = "vault";
 const recordKey = "wallet";
-const associatedData = new TextEncoder().encode("Canopy demo wallet v1");
+const associatedData = new TextEncoder().encode("Canopy Hashstone 792cf696 demo vault");
 
 export class DemoStorageError extends Error {
   constructor(cause) {

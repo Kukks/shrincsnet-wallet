@@ -50,7 +50,7 @@ Object.defineProperty(globalThis, "localStorage", {
   }
 });
 
-function snapshot(value = 900, profile = "v2", fingerprint = id) {
+function snapshot(value = 900, profile = "hashstone", fingerprint = id) {
   const output = { txid, vout: 0, value, confirmed: true, witness };
   const transaction = { txid, delta: value, time: 160, confirmed: true, outgoing: false, raw };
   const row = { address, branch: 0, index: 1, balance: value, confirmed: value, pending: 0, used: true,
@@ -70,7 +70,7 @@ async function decrypt(name, stored) {
   const associatedData = encoder.encode(name);
   const material = await crypto.subtle.importKey("raw", encoder.encode(words), "HKDF", false, ["deriveKey"]);
   const key = await crypto.subtle.deriveKey({
-    name: "HKDF", hash: "SHA-256", salt: encoder.encode("Canopy dashboard snapshot v1"), info: associatedData
+    name: "HKDF", hash: "SHA-256", salt: encoder.encode("Canopy Hashstone 792cf696 dashboard"), info: associatedData
   }, material, { name: "AES-GCM", length: 256 }, false, ["decrypt"]);
   const bytes = Buffer.from(stored, "base64");
   return new TextDecoder().decode(await crypto.subtle.decrypt(
@@ -103,7 +103,7 @@ beforeEach(() => {
 });
 
 test("persisted snapshots encrypt only dashboard fields and allow authenticated preview", async () => {
-  const cache = createSnapshotCache(words, "v2", record);
+  const cache = createSnapshotCache(words, "hashstone", record);
   const before = Date.now();
   await cache.write(snapshot());
   const [name, first] = [...entries.entries()][0];
@@ -117,7 +117,7 @@ test("persisted snapshots encrypt only dashboard fields and allow authenticated 
   }
   const [cachedAt, stored] = JSON.parse(plaintext);
   assert.ok(cachedAt >= before && cachedAt <= Date.now());
-  assert.deepEqual(stored.coins, [{ txid, vout: 0, value: 900, confirmed: true, address, branch: 0, index: 1, policy: "v2" }]);
+  assert.deepEqual(stored.coins, [{ txid, vout: 0, value: 900, confirmed: true, address, branch: 0, index: 1 }]);
   assert.deepEqual(stored.activity, [{ txid, delta: 900, time: 160, confirmed: true, outgoing: false }]);
   assert.deepEqual(stored.watched[0].utxos, [{ txid, vout: 0, value: 900, confirmed: true }]);
   assert.deepEqual(stored.watched[0].history, [{ txid, delta: 900, time: 160, confirmed: true }]);
@@ -129,8 +129,8 @@ test("persisted snapshots encrypt only dashboard fields and allow authenticated 
   cache.close();
   assert.equal(await cache.read(), undefined);
   const normalized = "  " + words.toUpperCase().replaceAll(" ", "   ") + "  ";
-  const reopened = createSnapshotCache(normalized, "v2", record);
-  assert.deepEqual(await reopened.read(), { ...stored, profile: "v2", cachedAt,
+  const reopened = createSnapshotCache(normalized, "hashstone", record);
+  assert.deepEqual(await reopened.read(), { ...stored, profile: "hashstone", cachedAt,
     cached: true, live: false, freshWallet: false });
   await reopened.write(snapshot(950));
   assert.notDeepEqual(Buffer.from(entries.get(name), "base64").subarray(0, 12),
@@ -138,46 +138,42 @@ test("persisted snapshots encrypt only dashboard fields and allow authenticated 
   assert.equal((await reopened.read(id)).spendable, 950);
 });
 
-test("policy snapshots retain per-policy cursors and watched-address policies", async () => {
-  const cache = createSnapshotCache(words, "v4", record);
-  const value = snapshot(1_000, "v4", id);
-  value.policy = "v5";
-  value.cursors = { v4: [1, 0], v5: [2, 1], invalid: [9, 9] };
-  value.coins = [{ ...value.coins[0], policy: "v4" }];
-  value.watched = [
-    { ...value.watched[0], policy: "v4" },
-    { ...value.watched[1], policy: "v5" }
-  ];
+test("previews exclude retired metadata and all signing state", async () => {
+  const cache = createSnapshotCache(words, "hashstone", record);
+  const value = snapshot();
+  value.policy = "v8";
+  value.cursors = { v8: [3, 2] };
+  value.coins[0].policy = "v8";
+  value.watched[0].leafIndex = 5;
+  value.reservations = { key: 12 };
   await cache.write(value);
   const preview = await cache.read();
-  assert.equal(preview.policy, "v5");
-  assert.deepEqual(preview.cursors, { v4: [1, 0], v5: [2, 1] });
-  assert.deepEqual(preview.coins.map(coin => coin.policy), ["v4"]);
-  assert.deepEqual(preview.watched.map(row => row.policy), ["v4", "v5"]);
+  for (const name of ["policy", "cursors", "reservations", "leafIndex"])
+    assert.ok(!JSON.stringify(preview).includes(name));
 });
 
 test("moved, altered and malformed ciphertext are cache misses", async () => {
-  const cache = createSnapshotCache(words, "v2", record);
+  const cache = createSnapshotCache(words, "hashstone", record);
   await cache.write(snapshot());
   const [name, stored] = [...entries.entries()][0];
   assert.equal(await cache.read(otherId), undefined);
   await cache.write(snapshot(10, "v1"));
-  await cache.write(snapshot(10, "v2", otherId));
+  await cache.write(snapshot(10, "hashstone", otherId));
   assert.equal(entries.get(name), stored);
 
   const otherProfile = createSnapshotCache(words, "v1", record);
-  const otherVault = createSnapshotCache(words, "v2", otherRecord);
+  const otherVault = createSnapshotCache(words, "hashstone", otherRecord);
   await otherProfile.write(snapshot(12, "v1", otherId));
   await otherVault.write(snapshot(14));
-  const [profileKey, vaultKey] = [...entries.keys()].slice(1);
-  entries.set(profileKey, stored);
+  assert.equal(entries.size, 2);
+  const [, vaultKey] = [...entries.keys()];
   entries.set(vaultKey, stored);
   assert.equal(await otherProfile.read(), undefined);
   assert.equal(await otherVault.read(), undefined);
-  const wrongPhrase = createSnapshotCache(otherWords, "v2", record);
+  const wrongPhrase = createSnapshotCache(otherWords, "hashstone", record);
   assert.equal(await wrongPhrase.read(), undefined);
 
-  const reopened = createSnapshotCache(words, "v2", record);
+  const reopened = createSnapshotCache(words, "hashstone", record);
   const altered = Buffer.from(stored, "base64");
   altered[altered.length - 1] ^= 0x80;
   entries.set(name, altered.toString("base64"));
@@ -189,7 +185,7 @@ test("moved, altered and malformed ciphertext are cache misses", async () => {
 });
 
 test("oversized or invalid snapshots leave the last complete balance and coin list in place", async () => {
-  const cache = createSnapshotCache(words, "v2", record);
+  const cache = createSnapshotCache(words, "hashstone", record);
   await cache.write(snapshot());
   const [name, stored] = [...entries.entries()][0];
   const large = snapshot(1_000);
@@ -206,7 +202,7 @@ test("oversized or invalid snapshots leave the last complete balance and coin li
 });
 
 test("only the latest write can win even if older encryption finishes last", async () => {
-  const cache = createSnapshotCache(words, "v2", record);
+  const cache = createSnapshotCache(words, "hashstone", record);
   const gate = pauseNextEncryption();
   const older = cache.write(snapshot(800));
   await gate.entered;
@@ -219,28 +215,19 @@ test("only the latest write can win even if older encryption finishes last", asy
   assert.equal((await cache.read()).spendable, 900);
 });
 
-test("clearing a record clears every profile and invalidates pending writes across reopen", async () => {
-  const cache = createSnapshotCache(words, "v2", record);
-  const original = createSnapshotCache(words, "v1", record);
-  const hybrid = createSnapshotCache(words, "v3", record);
-  const hashstone = createSnapshotCache(words, "v4", record);
-  const separate = createSnapshotCache(words, "v2", otherRecord);
-  await Promise.all([cache.write(snapshot()), original.write(snapshot(111, "v1", otherId)), separate.write(snapshot(222)),
-    hybrid.write(snapshot(333, "v3", otherId)), hashstone.write(snapshot(444, "v4", otherId))]);
-  assert.equal(entries.size, 5);
-  assert.equal((await hybrid.read()).spendable, 333);
-  assert.equal((await hashstone.read()).spendable, 444);
+test("clearing one record preserves other vaults and fences pending writes", async () => {
+  const cache = createSnapshotCache(words, "hashstone", record);
+  const separate = createSnapshotCache(words, "hashstone", otherRecord);
+  await Promise.all([cache.write(snapshot()), separate.write(snapshot(222))]);
+  assert.equal(entries.size, 2);
   const gate = pauseNextEncryption();
   const old = cache.write(snapshot(700));
   await gate.entered;
   try {
     clearSnapshotCache(record);
     assert.equal(entries.size, 1);
-    assert.equal(await original.read(), undefined);
     assert.equal(await cache.read(), undefined);
-    assert.equal(await hybrid.read(), undefined);
-    assert.equal(await hashstone.read(), undefined);
-    const reopened = createSnapshotCache(words, "v2", record);
+    const reopened = createSnapshotCache(words, "hashstone", record);
     await reopened.write(snapshot(123));
     cache.close();
     assert.equal((await reopened.read()).spendable, 123);
@@ -248,22 +235,22 @@ test("clearing a record clears every profile and invalidates pending writes acro
     gate.release();
   }
   await old;
-  const reopened = createSnapshotCache(words, "v2", record);
+  const reopened = createSnapshotCache(words, "hashstone", record);
   assert.equal((await reopened.read()).spendable, 123);
   assert.equal((await separate.read()).spendable, 222);
 });
 
 test("closing and observing a removed entry fence writes, and persistence failures are benign", async () => {
-  const unsaved = createSnapshotCache(words, "v2", undefined);
+  const unsaved = createSnapshotCache(words, "hashstone", undefined);
   await unsaved.write(snapshot());
   assert.equal(await unsaved.read(), undefined);
-  const closed = createSnapshotCache(words, "v2", record);
+  const closed = createSnapshotCache(words, "hashstone", record);
   const pending = closed.write(snapshot());
   closed.close();
   await pending;
   assert.equal(entries.size, 0);
 
-  const cache = createSnapshotCache(words, "v2", record);
+  const cache = createSnapshotCache(words, "hashstone", record);
   full = true;
   try {
     await cache.write(snapshot());
@@ -280,7 +267,7 @@ test("closing and observing a removed entry fence writes, and persistence failur
     blocked = false;
   }
 
-  const open = createSnapshotCache(words, "v2", record);
+  const open = createSnapshotCache(words, "hashstone", record);
   await open.write(snapshot());
   const [name] = entries.keys();
   onStorage({ key: name, newValue: null, storageArea: storage });
@@ -290,7 +277,7 @@ test("closing and observing a removed entry fence writes, and persistence failur
 });
 
 test("reset reaches another tab with its first snapshot pending", async () => {
-  const peer = createPeerCache(words, "v2", record);
+  const peer = createPeerCache(words, "hashstone", record);
   const gate = pauseNextEncryption();
   const pending = peer.write(snapshot());
   await gate.entered;
@@ -299,7 +286,7 @@ test("reset reaches another tab with its first snapshot pending", async () => {
     clearSnapshotCache(record);
     assert.equal(entries.size, 0);
     const events = storageEvents.splice(0);
-    assert.ok(events.some(event => event.key.endsWith("/v2") && event.oldValue === "" && event.newValue === null));
+    assert.ok(events.some(event => event.key.endsWith("/hashstone") && event.oldValue === "" && event.newValue === null));
     for (const event of events) onPeerStorage(event);
     assert.equal(storageEvents.length, 0);
   } finally {
@@ -311,7 +298,7 @@ test("reset reaches another tab with its first snapshot pending", async () => {
 });
 
 test("clearing local storage in another tab invalidates open handles", async () => {
-  const peer = createPeerCache(words, "v2", record);
+  const peer = createPeerCache(words, "hashstone", record);
   await peer.write(snapshot());
   onPeerStorage({ key: null, newValue: null, storageArea: {} });
   assert.equal((await peer.read()).spendable, 900);

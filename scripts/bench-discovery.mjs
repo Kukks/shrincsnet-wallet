@@ -14,10 +14,10 @@ const devices = (process.env.CANOPY_BENCH_DEVICES ?? "1/8,8/8,8/2").split(",").m
 assert.ok(Number.isInteger(repeats) && repeats > 0);
 assert.ok(devices.every(([cores, memory]) => Number.isInteger(cores) && cores > 0 && memory > 0));
 
-const vector = JSON.parse(await readFile(new URL("../tests/Signer/recovery-v2.json", import.meta.url), "utf8"));
+const vector = JSON.parse(await readFile(new URL("../tests/Signer/recovery.json", import.meta.url), "utf8"));
 const firstAddress = vector.outputs.find(({ branch, index }) => branch === 0 && index === 0).address;
 const genesis = "0100000000000000000000000000000000000000000000000000000000000000000000003ba3edfd7a7b12b27ac72c3e67768f617fc81bc3888a51323a9fb8aa4b1e5e4a008f4d5fae77031e8ad22203";
-const activation = "0000002083fd5fc455f8beda229b9aae1b9ef88c7630f82d0c3b996aa6ce84de8601000058315e0dec52fb339ad2bcba83066002d9a6baefe14f9be642885dc5d9fd05f83a8a1c6bae77031ed2113800";
+const activation = "00000020f61eee3b63a380a477a063af32b2bbc97c9ff9f01f2c4225e973988108000000d1b2f5a212d4ffd6b9c659df966e604e6a925b1c18dce56497853012e2805907a1c92b6bae77031ec4440800";
 const hash = data => createHash("sha256").update(data).digest();
 const headerHash = header => hash(hash(Buffer.from(header, "hex"))).reverse().toString("hex");
 const genesisHash = headerHash(genesis);
@@ -53,9 +53,7 @@ const server = createServer(async (request, response) => {
             headers.etag = `"${size}-${mtimeMs}"`;
             if (request.headers["if-none-match"] === headers.etag) return response.writeHead(304, headers).end();
         }
-        const body = rest.join("/") === "app.js"
-            ? Buffer.from((await readFile(file, "utf8")).replace('wallet.create()', 'wallet.create("v2")'))
-            : await readFile(file);
+        const body = await readFile(file);
         if (runtimeAsset) runtimeBytes += body.length;
         if (native) nativeFetches++;
         response.writeHead(200, { ...headers, "content-length": body.length }).end(body);
@@ -80,10 +78,9 @@ function installMeasures({ cores, memory, words, genesisHash, activationHash }) 
         }));
         if (url.origin !== "https://mempool.shrincsnet.com") throw new Error("Unexpected request " + url);
         if (url.pathname === "/api/block-height/0") return reply(genesisHash);
-        if (url.pathname === "/api/block-height/1850") return reply(activationHash);
+        if (url.pathname === "/api/block-height/1") return reply(activationHash);
         if (url.pathname === "/api/blocks/tip/hash") return reply(activationHash);
         if (url.pathname === "/api/block/" + activationHash) return reply({ id: activationHash, height: 2040 }, true);
-        if (url.pathname === "/api/v1/p2mr/tripwire") return reply({ supported: true, active: true, tripped: false }, true);
         throw new Error("Unexpected explorer request " + url);
     };
     window.Worker = class extends Worker {
@@ -142,7 +139,7 @@ async function run(browser, url, cores, memory) {
                 if (message.type() === "error") console.error(message.text());
             });
         }
-        await page.addInitScript(installMeasures, { cores, memory, words: vector.mnemonic, genesisHash, activationHash });
+        await page.addInitScript(installMeasures, { cores, memory, words: vector.words, genesisHash, activationHash });
         let subscriptions, firstListen, lastListen;
         await page.routeWebSocket("**/*", socket => {
             assert.equal(socket.url(), "wss://shrincsnet.com/electrum-websocket");
@@ -173,6 +170,7 @@ async function run(browser, url, cores, memory) {
             else {
                 await page.goto(url);
                 await page.locator("#create").click();
+                await page.waitForFunction(() => window.discoveryBench.addresses.size >= 20, undefined, { timeout: 120_000 });
             }
             await page.waitForFunction(() => window.discoveryBench.ready !== null, undefined, { timeout: 120_000 });
             const data = await page.evaluate(() => {
@@ -204,7 +202,7 @@ async function run(browser, url, cores, memory) {
         }
 
         const cold = await measure();
-        await page.waitForFunction(() => Object.keys(localStorage).some(key => key.startsWith("shrincsnet-wallet/snapshot-cache/")),
+        await page.waitForFunction(() => Object.keys(localStorage).some(key => key.startsWith("canopy/792cf696/snapshot-cache/")),
             undefined, { timeout: 5_000 });
         const warm = await measure(true);
         assert.equal(cold.addressDigest, warm.addressDigest, "Reload should monitor the same addresses");

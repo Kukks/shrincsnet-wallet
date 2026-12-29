@@ -2,8 +2,8 @@ import { connectElectrum } from "./electrum.js";
 
 export const API = "https://mempool.shrincsnet.com/api";
 export const GENESIS = "00000008819873e925422c1ff0f99f7cc9bbb232af63a077a480a3633bee1ef6";
-export const HASHCOVER_HEIGHT = 1850;
-export const HASHCOVER_BLOCK = "0000017290092a4e4828d1831cbe749c56fb938e8c1fb87e784825f31a91bf3f";
+export const HASHSTONE_HEIGHT = 1;
+export const HASHSTONE_BLOCK = "000001b79fd622b52cdda534e19b38d95414b0aa1ed7fa408e02c6ea7606c6bb";
 
 const COIN_LIMIT = 2_100_000_000_000_000;
 const HEX64 = /^[a-f0-9]{64}$/;
@@ -15,7 +15,6 @@ const POLY = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3];
 let lastStatus;
 let validUntil = 0;
 let checking;
-let tripwireUnavailable = false;
 const addressBurst = 18;
 let addressBudget = addressBurst;
 let lastAddressRequest = Date.now();
@@ -107,36 +106,21 @@ async function request(path, { method = "GET", body, json = false, signal } = {}
   }
 }
 
-async function optionalTripwire() {
-  if (tripwireUnavailable) return null;
-  try {
-    return await request("/v1/p2mr/tripwire", { json: true });
-  } catch (error) {
-    if (error?.status === 404 || error?.status === 410) tripwireUnavailable = true;
-    return null;
-  }
-}
-
 async function inspectNetwork() {
-  const [genesis, activation, tip, tripwire] = await Promise.all([
+  const [genesis, activation, tip] = await Promise.all([
     request("/block-height/0"),
-    request("/block-height/" + HASHCOVER_HEIGHT),
-    request("/blocks/tip/hash").then(hash),
-    optionalTripwire()
+    request("/block-height/" + HASHSTONE_HEIGHT),
+    request("/blocks/tip/hash").then(hash)
   ]);
-  if (genesis !== GENESIS || activation !== HASHCOVER_BLOCK) {
+  if (genesis !== GENESIS || activation !== HASHSTONE_BLOCK) {
     throw new Error("Explorer did not match the pinned SHRINCSnet chain.");
   }
   const block = await request("/block/" + tip, { json: true });
   const height = integer(block?.height, "tip height");
-  if (block?.id !== tip || height < HASHCOVER_HEIGHT) {
-    throw new Error("Could not verify an active Hashcover tip on SHRINCSnet.");
+  if (block?.id !== tip || height < HASHSTONE_HEIGHT) {
+    throw new Error("Could not verify an active Hashstone tip on SHRINCSnet.");
   }
-  if (tripwire !== null && (tripwire?.supported !== true || tripwire?.active !== true))
-    invalid("tripwire deployment");
-  return Object.freeze({ height, tip, hashcoverActive: true, tripwire: tripwire === null ? null : Object.freeze({
-    supported: true, active: true, tripped: bool(tripwire.tripped, "tripwire status")
-  }) });
+  return Object.freeze({ height, tip, hashstoneActive: true });
 }
 
 export function networkStatus({ fresh = false } = {}) {
@@ -289,7 +273,7 @@ export async function openWalletScanner({ signal, onChange } = {}) {
   function notify(method, params) {
     if (method === headerMethod) {
       const tip = params?.[0];
-      const nextHeight = integer(tip?.height, "Electrum tip height", HASHCOVER_HEIGHT);
+      const nextHeight = integer(tip?.height, "Electrum tip height", HASHSTONE_HEIGHT);
       if (typeof tip?.hex !== "string" || tip.hex.length !== 160 || !RAW_HEX.test(tip.hex)) invalid("Electrum tip header");
       if (tip.hex !== header) {
         height = nextHeight;
@@ -329,10 +313,10 @@ export async function openWalletScanner({ signal, onChange } = {}) {
       }, signal);
       socket = candidate;
       const [genesis, activation, tip] = await candidate.batch([
-        ["blockchain.block.header", [0]], ["blockchain.block.header", [HASHCOVER_HEIGHT]],
+        ["blockchain.block.header", [0]], ["blockchain.block.header", [HASHSTONE_HEIGHT]],
         [headerMethod, []]
       ]);
-      if (await headerHash(genesis) !== GENESIS || await headerHash(activation) !== HASHCOVER_BLOCK) {
+      if (await headerHash(genesis) !== GENESIS || await headerHash(activation) !== HASHSTONE_BLOCK) {
         throw new Error("Electrum did not match the pinned SHRINCSnet chain.");
       }
       signal?.throwIfAborted();

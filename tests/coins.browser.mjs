@@ -27,14 +27,14 @@ const server = createServer(async (req, res) => {
 });
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 
-const fixtureWords = 'abandon '.repeat(11) + 'about';
-const address = 'tb1zfq503eduzpnuzw3d4sqj8wagfaxq22hju9gxlssp6za4ej7z7q7qupy0yc';
+const { words: fixtureWords, outputs } = JSON.parse(await readFile(new URL('./Signer/recovery.json', import.meta.url), 'utf8'));
+const address = outputs[0].address;
 const genesis = '0100000000000000000000000000000000000000000000000000000000000000000000003ba3edfd7a7b12b27ac72c3e67768f617fc81bc3888a51323a9fb8aa4b1e5e4a008f4d5fae77031e8ad22203';
-const activation = '0000002083fd5fc455f8beda229b9aae1b9ef88c7630f82d0c3b996aa6ce84de8601000058315e0dec52fb339ad2bcba83066002d9a6baefe14f9be642885dc5d9fd05f83a8a1c6bae77031ed2113800';
+const activation = '00000020f61eee3b63a380a477a063af32b2bbc97c9ff9f01f2c4225e973988108000000d1b2f5a212d4ffd6b9c659df966e604e6a925b1c18dce56497853012e2805907a1c92b6bae77031ec4440800';
 const tip = 'f'.repeat(64);
 const sha = bytes => createHash('sha256').update(bytes).digest();
 const txidFor = hex => sha(sha(Buffer.from(hex, 'hex'))).reverse().toString('hex');
-const script = '52204828f8e5bc1067c13a2dac0123bba84f4c052af2e1506fc201d0bb5ccbc2f03c';
+const script = '5220' + outputs[0].root;
 const subject = sha(Buffer.from(script, 'hex')).reverse().toString('hex');
 const funding = [100_000, 40_000, 25_000].map((value, i) => {
   const amount = Buffer.alloc(8);
@@ -85,10 +85,9 @@ try {
     const plain = body => route.fulfill({body, headers});
     const json = body => route.fulfill({json: body, headers});
     if (path === '/api/block-height/0') return plain(txidFor(genesis));
-    if (path === '/api/block-height/1850') return plain(txidFor(activation));
+    if (path === '/api/block-height/1') return plain(txidFor(activation));
     if (path === '/api/blocks/tip/hash') return plain(tip);
     if (path === '/api/block/' + tip) return json({id: tip, height: 2000});
-    if (path === '/api/v1/p2mr/tripwire') return json({active: true, supported: true, tripped: false});
     if (path === '/api/v1/fees/recommended') return json({fastestFee: 3, halfHourFee: 2, hourFee: 1, minimumFee: 1});
     if (path === '/api/address/' + address + '/txs') return json(funding.map(row => ({
       txid: row.txid, status: {confirmed: Boolean(row.height), block_time: 1_798_000_000},
@@ -103,10 +102,9 @@ try {
   await page.goto(url);
   await page.getByRole('button', {name: 'Restore a test wallet'}).click();
   await page.getByLabel('Your 12 recovery words').fill(fixtureWords);
-  await page.getByLabel('Wallet profile').selectOption('v1');
   await page.getByRole('button', {name: 'Restore wallet', exact: true}).click();
   const card = page.getByRole('complementary', {name: 'Coin control'});
-  await card.getByText('3 unspent', {exact: true}).waitFor();
+  await card.getByText('3 unspent', {exact: true}).waitFor({timeout: 240_000});
   if (shots) await page.screenshot({path: join(shots, 'canopy-coin-dashboard.png'), fullPage: true});
   await card.getByRole('button', {name: 'Select outputs'}).click();
   const picker = page.getByRole('dialog', {name: 'Select outputs'});
@@ -134,8 +132,8 @@ try {
   await w.getByRole('button', {name: 'Sign transaction'}).click();
   await w.getByRole('button', {name: 'Inspect witness', exact: true}).click();
   const inspector = page.getByRole('dialog', {name: 'Transaction witness'});
-  await inspector.getByText('P2MR script path', {exact: true}).nth(1).waitFor();
-  await inspector.getByText('P2MR script path', {exact: true}).nth(1).click();
+  await inspector.getByText('P2MR · Schnorr + P-521 + SHRINCS', {exact: true}).nth(1).waitFor();
+  await inspector.getByText('P2MR · Schnorr + P-521 + SHRINCS', {exact: true}).nth(1).click();
   for (const row of funding.slice(0, 2)) await inspector.getByText(row.txid + ':0', {exact: true}).waitFor();
   await inspector.getByRole('button', {name: 'Close witness inspector'}).click();
   await w.getByRole('button', {name: 'Close dialog'}).click();

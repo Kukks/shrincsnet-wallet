@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Signer" />
+    <Compile Include="../Wallet.Wasm/*.cs" Exclude="../Wallet.Wasm/EntryPoint.cs" />
+    <ProjectReference Include="$(NBitcoinSource)/NBitcoin/NBitcoin.csproj" />
+    <PackageReference Include="Microsoft.TSS" Version="2.1.1" />
+  </ItemGroup>
+</Project>

@@ -87,17 +87,6 @@
   font-size: 12px;
   font-weight: 650;
 }
-.canopy-policy-chip {
-  justify-self: start;
-  width: max-content;
-  padding: 3px 8px;
-  border: 1px solid #74a68e;
-  border-radius: 999px;
-  background: #1b4b3e;
-  color: var(--lab-mint);
-  font-size: 11px;
-  font-weight: 650;
-}
 .canopy-copy {
   align-self: start;
   border: 1px solid currentColor;
@@ -166,11 +155,34 @@
   border-bottom: 0;
   border-radius: 11px 11px 0 0;
 }
+.canopy-connectors:has(+ .canopy-branches > :only-child)::before { height: 100%; }
+.canopy-connectors:has(+ .canopy-branches > :only-child)::after { content: none; }
 .canopy-branches {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 10px;
 }
+.canopy-branches-paired {
+  position: relative;
+  grid-auto-flow: column;
+  grid-template-rows: repeat(2, auto);
+  align-items: start;
+  gap: 6px 22px;
+  padding: 6px;
+}
+.canopy-branches-paired::before,
+.canopy-branches-paired::after {
+  content: "";
+  position: absolute;
+  inset-block: 0;
+  inset-inline-start: 0;
+  width: calc(50% - 5px);
+  border: 1px solid #a0bfa5;
+  border-radius: 13px;
+  pointer-events: none;
+}
+.canopy-branches-paired::after { inset-inline: auto 0; }
+.canopy-branches-paired .canopy-branch::before { content: none; }
 .canopy-branch,
 .canopy-leaf {
   --leaf-accent: var(--lab-mint);
@@ -216,6 +228,7 @@
   top: -4px;
   inset-inline-start: calc(50% - 4px);
 }
+.canopy-branch:only-child { grid-column: 1 / -1; }
 .canopy-branch[aria-selected=true],
 .canopy-branch:hover {
   border-color: var(--leaf-accent);
@@ -236,6 +249,7 @@
   font-size: 17px;
   letter-spacing: -.025em;
 }
+.canopy-branch-caption strong span { white-space: nowrap; }
 .canopy-branch-caption > span { color: #e0eadc; font-size: 11px; }
 .canopy-leaf-panels { margin-top: 10px; }
 .canopy-leaf {
@@ -367,7 +381,7 @@
   gap: 5px;
   margin-block: 10px;
 }
-.canopy-watch-controls input { grid-column: 1 / -1; }
+.canopy-watch-controls input { min-width: 0; }
 .canopy-watch-controls input,
 .canopy-watch-controls select { min-height: 34px; font-size: 11px; padding: 4px 5px; }
 .canopy-sr-only {
@@ -407,7 +421,6 @@
 .canopy-row-path,
 .canopy-row-amounts { display: flex; justify-content: space-between; gap: 5px; align-items: center; flex-wrap: wrap; }
 .canopy-row-path > span { color: #476958; }
-.canopy-row-path > .canopy-row-policy { color: #1f6952; font-weight: 650; }
 .canopy-row-amounts:empty { display: none; }
 .canopy-incoming { color: #63521f; }
 .canopy-state { font-size: 14px; padding: 12px 0; margin: 0; }
@@ -573,12 +586,6 @@
   .canopy-input > summary > code { grid-column: 2 / -1; }
 }
 
-.canopy-tag-explainer {
-  color: var(--lab-muted);
-  font-size: 13px;
-  margin: 5px 0 10px;
-  line-height: 1.5;
-}
 .canopy-proof-diagram {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));

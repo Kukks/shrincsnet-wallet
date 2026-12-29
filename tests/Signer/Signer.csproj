@@ -4,17 +4,10 @@
     <OutputType>Exe</OutputType>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
-    <NBitcoinSource Condition="'$(NBitcoinSource)' == ''">../../.deps/NBitcoin</NBitcoinSource>
   </PropertyGroup>
   <ItemGroup>
-    <EmbeddedResource Include="recovery-v1.json" LogicalName="Canopy.Recovery.v1.json" />
-    <EmbeddedResource Include="recovery-v2.json" LogicalName="Canopy.Recovery.v2.json" />
-    <EmbeddedResource Include="recovery-v3.json" LogicalName="Canopy.Recovery.v3.json" />
-    <EmbeddedResource Include="recovery-v4.json" LogicalName="Canopy.Recovery.v4.json" />
-    <Compile Include="../../Wallet.Wasm/WalletApi.cs" />
-    <Compile Include="../../Wallet.Wasm/SignetKeys.cs" />
-    <Compile Include="../../Wallet.Wasm/WalletPolicies.cs" />
-    <Compile Include="../../Wallet.Wasm/WalletInspection.cs" />
-    <ProjectReference Include="$(NBitcoinSource)/NBitcoin/NBitcoin.csproj" />
+    <EmbeddedResource Include="compact.json" LogicalName="Canopy.Compact.json" />
+    <EmbeddedResource Include="recovery.json" LogicalName="Canopy.Recovery.json" />
+    <ProjectReference Include="../../Wallet.Signer/Wallet.Signer.csproj" />
   </ItemGroup>
 </Project>

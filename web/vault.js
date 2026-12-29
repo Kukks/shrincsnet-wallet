@@ -1,8 +1,8 @@
-const storageKey = "shrincsnet-wallet:v1";
+const storageKey = "canopy/792cf696/vault";
 const iterations = 600_000;
 const maxWordsBytes = 512;
 const encoder = new TextEncoder();
-const associatedData = encoder.encode("SHRINCSnet Wallet Vault v1");
+const associatedData = encoder.encode("Canopy Hashstone 792cf696 password vault");
 
 function storage(action) {
     try {
@@ -20,7 +20,7 @@ function recordId(value) {
     try {
         const { salt } = JSON.parse(value);
         decode(salt, 16);
-        return "legacy-" + salt;
+        return "password-" + salt;
     } catch {
         return undefined;
     }

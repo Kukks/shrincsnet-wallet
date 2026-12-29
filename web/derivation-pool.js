@@ -4,7 +4,7 @@ const STARTUP_TIMEOUT = 6_000;
 const DERIVATION_TIMEOUT = 8_000;
 
 export function createDerivationPool({ words, id, profile, invoke, signal, getAsset = getDerivationAsset }) {
-  if (profile !== "v2" && profile !== "v3" && profile !== "v4") throw new Error("Unsupported derivation profile.");
+  if (profile !== "hashstone") throw new Error("Unsupported derivation profile.");
   let capacity = derivationWorkerCount();
   let closed = false;
   let primaryBusy = false;
@@ -101,8 +101,8 @@ export function createDerivationPool({ words, id, profile, invoke, signal, getAs
       if (!lane.ready) starting++;
       else if (!lane.job && cold.length) {
         lane.job = cold.shift();
-        const { branch, start, count, policy } = lane.job.request;
-        post(lane, { op: "addresses", branch, start, count, ...(policy ? { policy } : {}) }, DERIVATION_TIMEOUT);
+        const { branch, start, count } = lane.job.request;
+        post(lane, { op: "addresses", branch, start, count }, DERIVATION_TIMEOUT);
       }
     }
     const asset = capacity && cold.length > starting ? getAsset() : undefined;

@@ -1,0 +1,5 @@
+<Project>
+  <PropertyGroup>
+    <NBitcoinSource Condition="'$(NBitcoinSource)' == ''">$(MSBuildThisFileDirectory).deps/NBitcoin-hashstone</NBitcoinSource>
+  </PropertyGroup>
+</Project>

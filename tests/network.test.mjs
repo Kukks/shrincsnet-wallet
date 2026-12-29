@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  API, GENESIS, HASHCOVER_BLOCK, HASHCOVER_HEIGHT, networkStatus, scanAddress, getUtxos,
+  API, GENESIS, HASHSTONE_BLOCK, HASHSTONE_HEIGHT, networkStatus, scanAddress, getUtxos,
   getRawTx, getFees, broadcast, faucetUrl, explorerTx, openWalletScanner
 } from "../web/network.js";
 
@@ -13,12 +13,13 @@ const txid = "2".repeat(64);
 const spender = "3".repeat(64);
 
 test("validates the custom chain and parses address, fees and raw output data", async () => {
+  assert.equal(HASHSTONE_HEIGHT, 1);
+  assert.equal(HASHSTONE_BLOCK, "000001b79fd622b52cdda534e19b38d95414b0aa1ed7fa408e02c6ea7606c6bb");
   const handlers = new Map([
     ["/block-height/0", GENESIS],
-    ["/block-height/1850", HASHCOVER_BLOCK],
+    ["/block-height/1", HASHSTONE_BLOCK],
     ["/blocks/tip/hash", tip],
-    ["/block/" + tip, { id: tip, height: HASHCOVER_HEIGHT + 1 }],
-    ["/v1/p2mr/tripwire", { supported: true, active: true, tripped: false }],
+    ["/block/" + tip, { id: tip, height: HASHSTONE_HEIGHT + 1 }],
     ["/v1/fees/recommended", { fastestFee: 3, halfHourFee: 2, hourFee: 1.5, minimumFee: 1 }],
     ["/tx/" + txid + "/hex", raw],
     ["/address/" + address, { address, chain_stats: { tx_count: 2, funded_txo_sum: 10000, spent_txo_sum: 1000 },
@@ -46,8 +47,8 @@ test("validates the custom chain and parses address, fees and raw output data", 
     const value = handlers.get(path);
     return new Response(typeof value === "string" ? value : JSON.stringify(value));
   };
-  assert.equal((await networkStatus()).hashcoverActive, true);
-  assert.deepEqual((await networkStatus()).tripwire, { supported: true, active: true, tripped: false });
+  assert.equal((await networkStatus()).hashstoneActive, true);
+
   assert.deepEqual(await scanAddress(address), { confirmed: 9000, pending: -5000, balance: 4000, used: true,
     utxos: [{ txid, vout: 0, address, value: 4000, confirmed: true }],
     history: [{ txid, confirmed: true, time: 123, delta: -1000 },
@@ -62,10 +63,10 @@ test("validates the custom chain and parses address, fees and raw output data", 
   assert.equal((await getFees()).hourFee, 1.5);
   assert.equal(faucetUrl(address), "https://faucet.shrincsnet.com/?address=" + address);
   assert.equal(explorerTx(txid), "https://mempool.shrincsnet.com/tx/" + txid);
-  handlers.set("/block-height/1850", "3".repeat(64));
+  handlers.set("/block-height/1", "3".repeat(64));
   await assert.rejects(broadcast(raw, txid), /pinned SHRINCSnet chain/);
   assert.equal(posts, 0);
-  handlers.set("/block-height/1850", HASHCOVER_BLOCK);
+  handlers.set("/block-height/1", HASHSTONE_BLOCK);
   assert.equal(await broadcast(raw, txid), txid);
   assert.equal(posts, 1);
   await assert.rejects(broadcast(raw, "4".repeat(64)), /Unexpected transaction ID/);
@@ -97,40 +98,22 @@ test("validates the custom chain and parses address, fees and raw output data", 
   }
 });
 
-test("network status tolerates an absent P2MR tripwire endpoint", async () => {
-  const handlers = new Map([
-    ["/block-height/0", GENESIS],
-    ["/block-height/1850", HASHCOVER_BLOCK],
-    ["/blocks/tip/hash", tip],
-    ["/block/" + tip, { id: tip, height: HASHCOVER_HEIGHT + 1 }]
-  ]);
-  let tripwireRequests = 0;
-  const originalFetch = globalThis.fetch;
+test("blocks a retired signet with the same genesis before querying any wallet addresses", async t => {
+  const prior = globalThis.fetch;
+  t.after(() => { globalThis.fetch = prior; });
+  const calls = [];
   globalThis.fetch = async url => {
     const path = url.slice(API.length);
-    if (path === "/v1/p2mr/tripwire" && !handlers.has(path)) {
-      tripwireRequests++;
-      return new Response("Cannot GET /api/v1/p2mr/tripwire", { status: 404 });
-    }
-    assert.ok(handlers.has(path), path);
-    const value = handlers.get(path);
-    return new Response(typeof value === "string" ? value : JSON.stringify(value));
+    calls.push(path);
+    return new Response(new Map([
+      ["/block-height/0", GENESIS],
+      ["/block-height/1", "0000017290092a4e4828d1831cbe749c56fb938e8c1fb87e784825f31a91bf3f"],
+      ["/blocks/tip/hash", tip]
+    ]).get(path) ?? "", { status: 200 });
   };
-  try {
-    handlers.set("/v1/p2mr/tripwire", { supported: true, active: false, tripped: false });
-    await assert.rejects(networkStatus({ fresh: true }), /tripwire deployment/);
-    handlers.delete("/v1/p2mr/tripwire");
-    const status = await networkStatus({ fresh: true });
-    assert.equal(status.hashcoverActive, true);
-    assert.equal(status.height, HASHCOVER_HEIGHT + 1);
-    assert.equal(status.tripwire, null);
-    assert.equal(tripwireRequests, 1);
-    const cached = await networkStatus({ fresh: true });
-    assert.equal(cached.tripwire, null);
-    assert.equal(tripwireRequests, 1);
-  } finally {
-    globalThis.fetch = originalFetch;
-  }
+  await assert.rejects(networkStatus({ fresh: true }), /pinned SHRINCSnet chain/);
+  await assert.rejects(getUtxos(address), /pinned SHRINCSnet chain/);
+  assert.deepEqual([...new Set(calls)].sort(), ["/block-height/0", "/block-height/1", "/blocks/tip/hash"]);
 });
 
 test("HTTP fallback cancels sibling requests on failure and can retry on the same scanner", async () => {
@@ -140,10 +123,9 @@ test("HTTP fallback cancels sibling requests on failure and can retry on the sam
   const empty = { tx_count: 0, funded_txo_sum: 0, spent_txo_sum: 0 };
   const chain = new Map([
     ["/block-height/0", GENESIS],
-    ["/block-height/1850", HASHCOVER_BLOCK],
+    ["/block-height/1", HASHSTONE_BLOCK],
     ["/blocks/tip/hash", tip],
-    ["/block/" + tip, JSON.stringify({ id: tip, height: HASHCOVER_HEIGHT })],
-    ["/v1/p2mr/tripwire", JSON.stringify({ supported: true, active: true, tripped: false })]
+    ["/block/" + tip, JSON.stringify({ id: tip, height: HASHSTONE_HEIGHT })]
   ]);
   let requests = 0;
   let cancelled = 0;

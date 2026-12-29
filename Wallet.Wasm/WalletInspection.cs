@@ -8,8 +8,8 @@ internal static class WalletInspection
 {
     private const string Schnorr = "Schnorr";
     private const string Shrincs = "SHRINCS";
-    private const string Hybrid = "Schnorr + SHRINCS";
-    private const string HashstoneHybrid = "P-521 + SHRINCS";
+    private const string P521 = "P-521";
+    private const string AllThree = "Schnorr + P-521 + SHRINCS";
 
     internal static WalletReply TransactionDetails(Transaction tx, JsonElement request)
     {
@@ -106,8 +106,8 @@ internal static class WalletInspection
         {
             (Schnorr, 3) => ["Schnorr signature", "Tapscript", "Control block"],
             (Shrincs, 3) => ["SHRINCS signature", "Tapscript", "Control block"],
-            (Hybrid, 4) => ["SHRINCS signature", "Schnorr signature", "Tapscript", "Control block"],
-            (HashstoneHybrid, 4) => ["SHRINCS signature", "P-521 signature", "Tapscript", "Control block"],
+            (P521, 3) => ["P-521 signature", "Tapscript", "Control block"],
+            (AllThree, 5) => ["SHRINCS signature", "P-521 signature", "Schnorr signature", "Tapscript", "Control block"],
             _ => null
         };
         if (annex is not null && roles is not null)
@@ -118,21 +118,18 @@ internal static class WalletInspection
     internal static WalletLeafView DescribeLeaf(TapScript leaf, byte[] control)
     {
         var ops = leaf.Script.ToOps().ToArray();
-        (string? Name, string?[] Roles) description = leaf.Version == TapLeafVersion.C0 ? leaf.Script.ToBytes() switch
+        (string? Name, string?[] Roles) description = leaf.Version == TapLeafVersion.C2 ? leaf.Script.ToBytes() switch
         {
             [32, .., (byte)OpcodeType.OP_CHECKSIG] when leaf.Script.Length == 34 =>
                 (Schnorr, ["Schnorr public key", null]),
-            [ShrincsPublicKey.Size, .., (byte)OpcodeType.OP_CHECKSHRINCS] when leaf.Script.Length == 50 =>
+            [ShrincsPublicKey.Size, .., (byte)OpcodeType.OP_CHECKSIG] when leaf.Script.Length == 50 =>
                 (Shrincs, ["SHRINCS public key", null]),
-            [32, .., (byte)OpcodeType.OP_CHECKSHRINCS] when leaf.Script.Length == 84 &&
-                ops is [_, { Code: OpcodeType.OP_DROP }, { Code: (OpcodeType)ShrincsPublicKey.Size }, _] =>
-                (Shrincs, ["Derivation tag", null, "SHRINCS public key", null]),
-            [32, .., (byte)OpcodeType.OP_CHECKSHRINCS] when leaf.Script.Length == 84 &&
-                ops is [_, { Code: OpcodeType.OP_CHECKSIGVERIFY }, { Code: (OpcodeType)ShrincsPublicKey.Size }, _] =>
-                (Hybrid, ["Schnorr public key", null, "SHRINCS public key", null]),
-            [P521PublicKey.Size, .., (byte)OpcodeType.OP_CHECKSHRINCS] when leaf.Script.Length == 118 &&
-                ops is [_, { Code: OpcodeType.OP_CHECKSIGVERIFY }, { Code: (OpcodeType)ShrincsPublicKey.Size }, _] =>
-                (HashstoneHybrid, ["P-521 public key", null, "SHRINCS public key", null]),
+            [P521PublicKey.Size, .., (byte)OpcodeType.OP_CHECKSIG] when leaf.Script.Length == 68 =>
+                (P521, ["P-521 public key", null]),
+            [32, .., (byte)OpcodeType.OP_CHECKSIG] when leaf.Script.Length == 152 &&
+                ops is [_, { Code: OpcodeType.OP_CHECKSIGVERIFY }, { Code: (OpcodeType)P521PublicKey.Size },
+                    { Code: OpcodeType.OP_CHECKSIGVERIFY }, { Code: (OpcodeType)ShrincsPublicKey.Size }, _] =>
+                (AllThree, ["Schnorr public key", null, "P-521 public key", null, "SHRINCS public key", null]),
             _ => (null, [])
         } : (null, []);
 

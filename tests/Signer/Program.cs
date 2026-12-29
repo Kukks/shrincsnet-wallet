@@ -3,49 +3,60 @@ using NBitcoin;
 using NBitcoin.Crypto;
 using Wallet.Wasm;
 
+if (args is ["--tpm-sim", var port])
+{
+    ProtectedStateTests.Simulator(int.Parse(port));
+    return;
+}
+
+if (args is ["--c2-vectors"])
+{
+    await HashstoneVectors.Verify();
+    return;
+}
+
 const string Words = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
 Require(!Ok(Call(new { op = "restore", words = new Mnemonic(Wordlist.English, new byte[32]).ToString() })),
     "Reject a valid mnemonic with a word count other than 12.");
 var restore = Call(new { op = "restore", words = Words });
 Require(Ok(restore), "Public seed should restore.");
 string id = restore.GetProperty("id").GetString()!;
-Require(id == "3fee447ea6b659223962deecfa78389e" && !restore.TryGetProperty("words", out _),
-    "Restore exposes only the deterministic wallet ID.");
-Require(restore.GetProperty("profile").GetString() == "v1", "An unversioned restore opens the original profile.");
-VerifyRecoveryProfile(Words, "v1");
-string[] receive = Addresses(0, 10, 2);
-string[] change = Addresses(1, 0, 2);
-Require(receive[0] == "tb1zfq503eduzpnuzw3d4sqj8wagfaxq22hju9gxlssp6za4ej7z7q7qupy0yc",
-    "The expected receive address is stable.");
-Require(receive.Concat(change).All(a => a.StartsWith("tb1z")) && receive.Concat(change).Distinct().Count() == 4,
-    "Receive and change addresses must be distinct witness v2.");
-
-var network = Bitcoin.Instance.Shrincsnet;
-var watched = Call(new { op = "watch" });
-var receiveWatch = HashcoverDescriptor.Parse(watched.GetProperty("receiveDescriptor").GetString()!, network);
-var changeWatch = HashcoverDescriptor.Parse(watched.GetProperty("changeDescriptor").GetString()!, network);
-Require(receiveWatch.Derive(10).GetAddress(network).ToString() == receive[0] &&
-    receiveWatch.Derive(11).GetAddress(network).ToString() == receive[1] &&
-    changeWatch.Derive(0).GetAddress(network).ToString() == change[0] &&
-    changeWatch.Derive(1).GetAddress(network).ToString() == change[1],
-    "Public descriptors reconstruct identical addresses.");
-Require(WalletApi.Destination(receive[0]).Equals(receiveWatch.Derive(10).ScriptPubKey),
-    "P2MR payment address parses through the native address API.");
-
-var tree = Call(new { op = "tree", branch = 0, index = 10 });
-var displayedLeaves = tree.GetProperty("leaves").EnumerateArray().ToArray();
-Require(tree.GetProperty("address").GetString() == receive[0] &&
-    ("5220" + tree.GetProperty("root").GetString()) == tree.GetProperty("scriptPubKey").GetString() &&
-    displayedLeaves.Length == 2 && displayedLeaves[1].GetProperty("opcodes").EnumerateArray().Last()
-        .GetProperty("name").GetString() == "OP_CHECKSHRINCS", "The tree inspector exposes the committed script and opcodes.");
-foreach (var displayed in displayedLeaves)
+Require(id is { Length: 32 } && !restore.TryGetProperty("words", out _) &&
+    restore.GetProperty("profile").GetString() == SignetKeys.Profile, "Open only the Hashstone wallet.");
+for (int i = 1; i <= 8; i++)
 {
-    var leaf = new TapScript(Script.FromHex(displayed.GetProperty("script").GetString()!),
-        (TapLeafVersion)displayed.GetProperty("version").GetInt32());
-    var proof = P2MRControlBlock.Parse(Convert.FromHexString(displayed.GetProperty("control").GetString()!));
-    Require(proof.VerifyCommitment(leaf, new uint256(Convert.FromHexString(tree.GetProperty("root").GetString()!))),
-        "Every displayed leaf proof commits to the displayed root.");
+    Require(!Ok(Call(new { op = "restore", words = Words, profile = $"v{i}" })) &&
+        !Ok(Call(new { op = "addresses", branch = 0, start = 0, count = 1, policy = $"v{i}" })),
+        "Reject retired wallet requests instead of silently deriving a new address.");
 }
+Require(!Ok(Call(new { op = "rotatePolicy", policy = "v8" })), "Retired policy rotation is unavailable.");
+Require(!Ok(Call(new { op = "restore", words = string.Join(" ", Enumerable.Repeat("abandon", 12)) })),
+    "Reject a bad BIP39 checksum.");
+Require(!Ok(Call(new { op = "watch", addresses = Array.Empty<object>() })), "Reject an empty watch export.");
+Require(!Ok(Call(new { op = "addresses", branch = 2, start = 0, count = 1 })) &&
+    !Ok(Call(new { op = "addresses", branch = 1, start = int.MaxValue, count = 2 })), "Enforce derivation bounds.");
+var network = Bitcoin.Instance.Shrincsnet;
+using var stream = typeof(Funding).Assembly.GetManifestResourceStream("Canopy.Recovery.json")!;
+using var recovery = JsonDocument.Parse(stream);
+Require(recovery.RootElement.GetProperty("words").GetString() == Words, "Use the public recovery fixture.");
+foreach (var entry in recovery.RootElement.GetProperty("outputs").EnumerateArray())
+{
+    int branch = entry.GetProperty("branch").GetInt32(), index = entry.GetProperty("index").GetInt32();
+    var tree = Call(new { op = "tree", branch, index });
+    Require(Ok(tree) && tree.GetProperty("address").GetString() == entry.GetProperty("address").GetString() &&
+        tree.GetProperty("root").GetString() == entry.GetProperty("root").GetString() &&
+        tree.GetProperty("scriptPubKey").GetString() == "5220" + entry.GetProperty("root").GetString(),
+        $"Recovery vector {branch}/{index} must match the independent implementation.");
+    var leaves = tree.GetProperty("leaves").EnumerateArray().ToArray();
+    Require(leaves.Length == 4 && leaves.All(leaf => leaf.GetProperty("version").GetInt32() == 0xc2 &&
+        leaf.GetProperty("control").GetString()!.StartsWith("c3", StringComparison.Ordinal)) &&
+        leaves.Select(leaf => leaf.GetProperty("script").GetString())
+            .SequenceEqual(entry.GetProperty("scripts").EnumerateObject().Select(pair => pair.Value.GetString())),
+        "All four scripts match the Hashstone node's reference keys.");
+}
+string[] receive = Addresses(0, 0, 2), change = Addresses(1, 0, 2);
+Require(receive.Concat(change).Distinct().Count() == 4, "Receive and change slots have distinct addresses.");
+Console.WriteLine($"Recovery verified for four addresses. First receive {receive[0]}.");
 
 var destination = new Mnemonic(Words, Wordlist.English);
 using var destKey = destination.DeriveExtKey().Derive(99).PrivateKey;
@@ -62,11 +73,11 @@ txB.Inputs[0].PrevOut = new OutPoint(uint256.One, 51);
 txB.Outputs[0].ScriptPubKey = WalletApi.Destination(change[0]);
 string rawB = txB.ToHex();
 string txidB = txB.GetHash().ToString();
-var a = new Funding(txid, 0, 55_000, 0, 10, raw);
-var b = new Funding(txid, 1, 45_000, 0, 11, raw);
+var a = new Funding(txid, 0, 55_000, 0, 0, raw);
+var b = new Funding(txid, 1, 45_000, 0, 1, raw);
 var c = new Funding(txidB, 0, 55_000, 1, 0, rawB);
 var vectors = new List<object>();
-Require(!Ok(Payment("quote", address, 25_000, "hybrid", [a])), "Canopy v1 cannot quote a hybrid spend.");
+Require(!Ok(Payment("quote", address, 25_000, "hybrid", [a])), "A two-key path is unavailable.");
 
 foreach (string mode in new[] { "schnorr", "shrincs" })
 {
@@ -82,14 +93,14 @@ foreach (string mode in new[] { "schnorr", "shrincs" })
     int vsize = parsed.GetVirtualSize();
     int sigsize = mode == "shrincs" ? ShrincsPublicKey.StatelessSignatureSize : 64;
     Require(parsed.Inputs.All(input => input.WitScript.PushCount == 3 &&
-        input.WitScript.GetUnsafePush(0).Length == sigsize && input.WitScript.GetUnsafePush(2).Length == 33),
+        input.WitScript.GetUnsafePush(0).Length == sigsize && input.WitScript.GetUnsafePush(2).Length == 65),
         "Both leaves must use valid witness lengths.");
     Require(parsed.GetHash().ToString() == signed.GetProperty("txid").GetString() &&
         parsed.Outputs[0].Value.Satoshi == 115_000 && parsed.Outputs[1].ScriptPubKey == WalletApi.Destination(change[1]) &&
         155_000 - parsed.TotalOut.Satoshi == vsize * 2, "Check outputs, serialized txid and exact fee.");
     var prevoutObjects = parsed.Inputs.Select(input =>
         (input.PrevOut.Hash == tx.GetHash() ? tx : txB).Outputs[input.PrevOut.N]).ToArray();
-    Require(VerifyInputs(parsed, prevoutObjects), "All inputs pass the native Hashcover interpreter.");
+    Require(VerifyInputs(parsed, prevoutObjects), "All inputs pass the native Hashstone interpreter.");
 
     string[] prevoutScripts = signed.GetProperty("prevoutScripts").EnumerateArray().Select(p => p.GetString()!).ToArray();
     var inspected = Call(new { op = "inspect", hex = parsed.ToHex(), prevoutScripts });
@@ -157,7 +168,10 @@ foreach (string mode in new[] { "schnorr", "shrincs" })
 
     Console.WriteLine($"{mode}: three inputs, {vsize} vB, {vsize * 2} sats fee.");
     var prevouts = prevoutObjects.Select(output => Convert.ToHexStringLower(output.ToBytes())).ToArray();
-    vectors.Add(new { mode, transaction = parsed.ToHex(), prevouts });
+    var inputs = parsed.Inputs.Select(input => coins.Single(coin =>
+        coin.txid == input.PrevOut.Hash.ToString() && coin.vout == input.PrevOut.N))
+        .Select(coin => new { coin.branch, coin.index });
+    vectors.Add(new { mode, hex = parsed.ToHex(), prevouts, vsize, inputs });
 }
 
 var max = Payment("sign", address, 0, "schnorr", [a, b]);
@@ -214,24 +228,15 @@ Require(!Ok(Payment("quote", destKey.PubKey.WitHash.GetAddress(Network.Main).ToS
     "Reject a mainnet destination.");
 Require(Ok(Call(new { op = "lock" })) && !Ok(Call(new { op = "addresses", branch = 0, start = 10, count = 2 })),
     "Lock clears the unlocked wallet.");
-Require(Ok(Call(new { op = "restore", words = Words })) && Addresses(0, 10, 2).SequenceEqual(receive),
+Require(Ok(Call(new { op = "restore", words = Words })) && Addresses(0, 0, 2).SequenceEqual(receive),
     "Recover exactly the same addresses.");
 
-Console.WriteLine($"Public BIP39 fixture ID {id}. First tested receive {receive[0]}.");
-Console.WriteLine("Passed derivation, quotes, verified multi-input signing in both modes, send max, mutations and recovery.");
-var perAddress = VerifyPerAddressWallet(Words, id, address, a);
-var hybrid = VerifyHybridWallet(Words, id, address, a);
-var hashstone = VerifyHashstoneWallet(Words, id, address, a);
-var registry = VerifyRegistryWallet(Words, address, a);
+VerifyPaths(Words, address, vectors);
+VerifyCompact(Words, address, a, vectors);
+ProtectedStateTests.Run();
 if (args.Length != 0)
-{
-    Require(Ok(Call(new { op = "restore", words = Words, profile = "v1" })), "Restore v1 for the independent vectors.");
-    File.WriteAllText(args.Single(), JsonSerializer.Serialize(new
-    {
-        words = Words, id, firstReceive = Addresses(0, 0, 1)[0], receive, change, address, coins = new[] { a, b, c },
-        vectors, perAddress, hybrid, hashstone, registry
-    }));
-}
+    File.WriteAllText(args[0], JsonSerializer.Serialize(vectors));
+Console.WriteLine($"Passed recovery, cache, inspection, funding, PSBT, coin selection and {vectors.Count} spend vectors.");
 
 static JsonElement Call(object request)
 {
@@ -241,853 +246,349 @@ static JsonElement Call(object request)
 
 static bool Ok(JsonElement result) => result.GetProperty("ok").GetBoolean();
 
-static JsonElement[] VerifyRecoveryProfile(string words, string profile)
+static void VerifyCompact(string words, string address, Funding coin, List<object> vectors)
 {
-    using var stream = typeof(Funding).Assembly.GetManifestResourceStream($"Canopy.Recovery.{profile}.json")!;
-    using var vectors = JsonDocument.Parse(stream);
-    JsonElement fixture = vectors.RootElement;
-    Require(fixture.GetProperty("mnemonic").GetString() == words, "The recovery vectors use the public BIP39 fixture.");
-    var outputs = fixture.GetProperty("outputs").EnumerateArray().ToArray();
-    foreach (var output in outputs)
-    {
-        int branch = output.GetProperty("branch").GetInt32();
-        int index = output.GetProperty("index").GetInt32();
-        var tree = Call(new { op = "tree", branch, index });
-        var derivation = tree.GetProperty("derivation");
-        var leaves = tree.GetProperty("leaves");
-        Check(derivation, "profile", fixture, "profile");
-        Check(derivation, "schnorrPath", output, "schnorrPath");
-        Check(derivation, "shrincsPath", output, "shrincsPath");
-        if (profile == "v3")
-            Check(derivation, "hybridSchnorrPath", output, "hybridSchnorrPath");
-        else
-            Require(!derivation.TryGetProperty("hybridSchnorrPath", out _), "Legacy profiles expose only their two paths.");
-        if (profile == "v4")
-            Check(derivation, "p521Path", output, "p521Path");
-        else
-            Require(!derivation.TryGetProperty("p521Path", out _), "Only Canopy v4 exposes the P-521 path.");
-        Check(tree, "address", output, "address");
-        Check(tree, "root", output, "root");
-        Check(leaves[0], "script", output, "schnorrScript");
-        Check(leaves[1], "script", output, "shrincsScript");
-    }
-    Console.WriteLine($"Canopy {profile} recovery vectors match all paths, leaf scripts, roots and addresses.");
-    return outputs.Select(output => output.Clone()).ToArray();
-
-    static void Check(JsonElement actual, string field, JsonElement expected, string vectorField) =>
-        Require(actual.GetProperty(field).GetString() == expected.GetProperty(vectorField).GetString(),
-            $"The recovery profile changed {vectorField}.");
-}
-
-static object VerifyPerAddressWallet(string words, string legacyId, string address, Funding legacyCoin)
-{
-    const string profile = "v2";
-    Require(Call(new { op = "create" }).GetProperty("profile").GetString() == "v1",
-        "An unversioned create request from an older client uses its original profile.");
-    var created = Call(new { op = "create", profile });
-    string generated = created.GetProperty("words").GetString()!;
-    Require(created.GetProperty("profile").GetString() == profile &&
-        new Mnemonic(generated, Wordlist.English) is { IsValidChecksum: true, Words.Length: 12 },
-        "New wallets use Canopy v2 and 12 BIP39 words.");
-    Require(Call(new { op = "restore", words = generated, profile }).GetProperty("id").GetString() ==
-        created.GetProperty("id").GetString(), "Recover a freshly created wallet in the selected profile.");
-
-    var opened = Call(new { op = "restore", words, profile });
-    string id = opened.GetProperty("id").GetString()!;
-    Require(id != legacyId && opened.GetProperty("profile").GetString() == profile &&
-        !opened.TryGetProperty("words", out _), "The two profiles have distinct wallet IDs.");
-    Require(!Ok(Call(new { op = "restore", words, profile = "v5" })) &&
-        !Ok(Call(new { op = "restore", words, profile = 2 })),
-        "Reject unknown or malformed recovery profiles.");
-    var outputs = VerifyRecoveryProfile(words, profile);
-    string[] AddressList(uint branch) => outputs.Where(row => row.GetProperty("branch").GetUInt32() == branch)
-        .Select(row => row.GetProperty("address").GetString()!).ToArray();
-    var receiveWithFirst = AddressList(0);
-    string firstReceive = receiveWithFirst[0];
-    string[] receive = receiveWithFirst[1..];
-    string[] change = AddressList(1);
-    Require(outputs.Select(row => row.GetProperty("shrincsScript").GetString()!).Distinct().Count() == outputs.Length &&
-        outputs.All(row => row.GetProperty("shrincsScript").GetString() is { Length: 100 } script &&
-            script.StartsWith("30") && script.EndsWith("d2")),
-        "Each index has a different SHRINCS key and the 50-byte leaf has no tag.");
-    Require(Addresses(0, 0, 1)[0] == firstReceive && Addresses(0, 10, 2).SequenceEqual(receive) &&
-        Addresses(1, 0, 2).SequenceEqual(change), "Address batches follow both HD paths.");
-    Require(!Ok(Call(new { op = "addresses", branch = 0, start = SignetKeys.MaxIndex, count = 2 })) &&
-        !Ok(Call(new { op = "tree", branch = 2, index = 0 })), "Reject invalid address coordinates.");
-    CheckAddressCache(words, profile, firstReceive, change[0]);
-
+    const string all = "schnorr-p521-shrincs";
+    const string single = "shrincs";
     var network = Bitcoin.Instance.Shrincsnet;
-    var watch = Call(new { op = "watch", receiveCount = 1, changeCount = 2 });
-    CheckDescriptors("receiveDescriptor", [firstReceive]);
-    CheckDescriptors("changeDescriptor", change);
-    Require(!Ok(Call(new { op = "watch", receiveCount = 0 })) && !Ok(Call(new { op = "watch", changeCount = 501 })),
-        "Reject invalid v2 watch ranges.");
-    void CheckDescriptors(string property, string[] addresses)
+    using var keys = new SignetKeys(new Mnemonic(words, Wordlist.English));
+    var secondParent = Transaction.Parse(coin.raw!, network);
+    secondParent.Inputs[0].PrevOut = new OutPoint(uint256.One, 77);
+    var second = coin with { raw = secondParent.ToHex(), txid = secondParent.GetHash().ToString() };
+    var store = new TestAllocator();
+    int changeIndex = 1;
+    var key = keys.Output(0, 0).KeysFor(WalletLeafPolicy.Resolve(single)).Shrincs;
+
+    JsonElement Pay(string op, string mode, Funding[] coins, IShrincsState? state = null, string? psbt = null,
+        bool stateful = true, int amount = 25_000)
     {
-        string[] descriptors = watch.GetProperty(property).GetString()!.Split('\n');
-        Require(descriptors.Length == addresses.Length, "Watch export covers the requested range.");
-        for (int i = 0; i < descriptors.Length; i++)
-        {
-            var descriptor = HashcoverDescriptor.Parse(descriptors[i], network);
-            Require(!descriptor.IsRanged && descriptor.Derive().GetAddress(network).ToString() == addresses[i],
-                "The fixed watch descriptor reproduces the indexed wallet address.");
-        }
+        var request = new { op, address, amount, mode, coins, psbt, stateful, exactInputs = true, rate = 2, changeIndex };
+        using var doc = JsonDocument.Parse(WalletApi.Invoke(JsonSerializer.Serialize(request), state));
+        return doc.RootElement.Clone();
     }
 
+    Require(!Ok(Pay("sign", single, [coin])), "Browser signing must fail closed when no state allocator exists.");
+    Require(!Ok(Pay("quote", "p521", [coin])), "Stateful mode requires a SHRINCS leaf.");
+    Require(!Ok(Pay("sign", single, [coin with { value = 99_000 }], store)), "Verify funding before allocation.");
+    var draft = Pay("exportPsbt", single, [coin], store);
+    var quote = Pay("quote", single, [coin], store);
+    Require(Ok(draft) && Ok(quote) && store.Calls == 0, "Reviewing and exporting cannot consume a leaf.");
+    Require(quote.GetProperty("inputSpending")[0].GetProperty("signatureSizes")[0].GetInt32() == 1031,
+        "Budget the deepest compact signature.");
+    Require(!Ok(Pay("importPsbt", single, [coin], psbt: draft.GetProperty("psbt").GetString())),
+        "Do not accept an unsigned draft.");
+    var approved = draft.GetProperty("psbt").GetString()!;
+    Require(!Ok(Pay("sign", single, [coin], store, approved, amount: 25_001)) && store.Calls == 0,
+        "Bind the external signer to the approved draft before allocating.");
+    Require(!Ok(Pay("sign", all, [coin], store, approved)) && store.Calls == 0,
+        "Do not switch paths during signing.");
+    Require(!Ok(Pay("sign", single, [coin], store)) && store.Calls == 0, "A protected signer must receive the reviewed PSBT.");
+    var first = Check(single, [coin], [548]);
+    Require(first.GetProperty("vsize").GetInt32() < quote.GetProperty("vsize").GetInt32() &&
+        first.GetProperty("fee").GetInt64() == quote.GetProperty("fee").GetInt64(),
+        "Using a shorter witness changes the effective rate without changing the approved fee.");
+    Require(!Ok(Pay("importPsbt", single, [coin], psbt: first.GetProperty("psbt").GetString(), stateful: false)),
+        "An imported compact signature cannot change a stateless review.");
+    store.Next[key] = 0;
+    Require(!Ok(Pay("sign", single, [coin], store, approved)), "Reject a repeated reservation even with a newly derived private key.");
+    store.Next[key] = 1;
+    store.FailAt = store.Calls + 2;
+    Require(!Ok(Pay("sign", single, [coin, second], store, Draft(single, [coin, second]))) && store.Next[key] == 3,
+        "A failure after the second commit burns both reservations.");
+    store.FailAt = 0;
+    Check(single, [coin, second], [596, 612]);
+    Require(store.Next[key] == 5, "The same address cannot re-use a leaf across inputs.");
+    Check(all, [coin], [548]);
     var funding = network.CreateTransaction();
-    funding.Inputs.Add(new OutPoint(uint256.One, 52));
-    funding.Outputs.Add(Money.Satoshis(55_000), WalletApi.Destination(receive[0]));
-    funding.Outputs.Add(Money.Satoshis(45_000), WalletApi.Destination(receive[1]));
-    funding.Outputs.Add(Money.Satoshis(55_000), WalletApi.Destination(change[0]));
-    string txid = funding.GetHash().ToString();
-    string raw = funding.ToHex();
-    Funding[] coins = [new(txid, 0, 55_000, 0, 10, raw), new(txid, 1, 45_000, 0, 11, raw), new(txid, 2, 55_000, 1, 0, raw)];
-    var vectors = new List<object>();
-    Require(!Ok(Payment("sign", address, 25_000, "shrincs", [legacyCoin])),
-        "Reject funding outputs from the other recovery profile.");
-    Require(!Ok(Payment("quote", address, 25_000, "hybrid", coins)), "Canopy v2 cannot quote a hybrid spend.");
+    funding.Version = 2;
+    funding.Inputs.Add(new OutPoint(uint256.Parse(new string('1', 64)), 1));
+    funding.Outputs.Add(Money.Satoshis(120_000), keys.Output(0, 0).ScriptPubKey);
+    var browserCoin = new Funding(funding.GetHash().ToString(), 0, 120_000, 0, 0, funding.ToHex());
+    changeIndex = 0;
+    using var fixture = typeof(Funding).Assembly.GetManifestResourceStream("Canopy.Compact.json")!;
+    using var compact = JsonDocument.Parse(fixture);
+    var request = compact.RootElement.GetProperty("request");
+    var review = WalletApi.OfflinePayment(keys, request);
+    Require(review.Psbt == Draft(all, [browserCoin]) && review.Fee == 978 && review.Vsize == 489,
+        "The desktop signer must accept the browser's exact request.");
+    var imported = Pay("importPsbt", all, [browserCoin], psbt: compact.RootElement.GetProperty("psbt").GetString());
+    Require(Ok(imported) && imported.GetProperty("vsize").GetInt32() == 372,
+        "The browser must accept the recorded signed payment.");
+    Check(all, [browserCoin], [564]);
+    changeIndex = 1;
+    Require(store.Next.Count == 2, "The combined path has independent signing state.");
+    Require(Ok(Call(new { op = "lock" })) && Ok(Call(new { op = "restore", words })),
+        "Reopen the signer without any counters in the recovery material.");
+    Require(!Ok(Pay("sign", single, [coin])), "Restoring from words cannot recreate protected state.");
+    Check(single, [coin], [628]);
+    store.Next[key] = 30;
+    Check(single, [coin, second], [1031, 1031]);
+    Require(store.Next[key] == 32 && !Ok(Pay("sign", single, [coin], store, approved)), "Exhaustion blocks compact signing.");
+    int calls = store.Calls;
+    var fallback = Pay("sign", single, [coin], store, stateful: false);
+    Require(Ok(fallback) && store.Calls == calls &&
+        fallback.GetProperty("vsize").GetInt32() == 1600, "A fresh stateless review still works after exhaustion.");
 
-    using var keys = new SignetKeys(new Mnemonic(words, Wordlist.English), profile);
-    foreach (string mode in new[] { "schnorr", "shrincs" })
+    var proposal = PSBT.Parse(draft.GetProperty("psbt").GetString()!, network);
+    var input = proposal.Inputs[0];
+    using var privateKey = keys.Shrincs(0, 0);
+    var path = input.GetHashcoverPaths().Single();
+    input.SignHashcover(path, privateKey);
+    Require(!Ok(Pay("importPsbt", single, [coin], psbt: proposal.ToBase64())),
+        "A full-size signature cannot silently replace a compact one.");
+    Console.WriteLine("Passed compact state, interrupted allocations, lock, restore, exhaustion and fallback.");
+
+    string Draft(string mode, Funding[] coins) => Pay("exportPsbt", mode, coins).GetProperty("psbt").GetString()!;
+
+    JsonElement Check(string mode, Funding[] coins, int[] sizes)
     {
-        bool pq = mode == "shrincs";
-        var quote = Payment("quote", address, 115_000, mode, coins.Select(coin => coin with { raw = null }).ToArray());
-        var draft = Payment("exportPsbt", address, 115_000, mode, coins);
-        var signed = Payment("sign", address, 115_000, mode, coins);
-        Require(Ok(quote) && Ok(draft) && Ok(signed), $"Quote, export, and sign with three v2 {mode} keys.");
-        foreach (string field in new[] { "amount", "fee", "total", "change", "vsize", "inputs", "selected" })
-            Require(quote.GetProperty(field).GetRawText() == signed.GetProperty(field).GetRawText() &&
-                draft.GetProperty(field).GetRawText() == signed.GetProperty(field).GetRawText(),
-                $"The v2 {mode} quote and PSBT must match the signed transaction.");
-        var tx = Transaction.Parse(signed.GetProperty("hex").GetString()!, network);
-        var prevouts = tx.Inputs.Select(input => funding.Outputs[input.PrevOut.N]).ToArray();
+        var reviewed = Pay("quote", mode, coins);
+        string unsigned = Draft(mode, coins);
+        var signed = Pay("sign", mode, coins, store, unsigned);
+        Require(Ok(signed), "The protected test signer should return a compact " + mode + " signature.");
+        string hex = signed.GetProperty("hex").GetString()!;
+        string psbt = signed.GetProperty("psbt").GetString()!;
+        var tx = Transaction.Parse(hex, network);
         int vsize = tx.GetVirtualSize();
-        int signatureSize = pq ? ShrincsPublicKey.StatelessSignatureSize : 64;
-        int scriptSize = pq ? 50 : 34;
-        Require(prevouts.Length == 3 && VerifyInputs(tx, prevouts) && tx.Inputs.All(input =>
-            input.WitScript.PushCount == 3 && input.WitScript.GetUnsafePush(0).Length == signatureSize &&
-            input.WitScript.GetUnsafePush(1).Length == scriptSize && input.WitScript.GetUnsafePush(2).Length == 33),
-            "The interpreter accepts each signature and exact witness shape for the selected address.");
-        Require(tx.Outputs[1].ScriptPubKey == WalletApi.Destination(change[1]) &&
-            155_000 - tx.TotalOut.Satoshi == vsize * 2 && signed.GetProperty("vsize").GetInt32() == vsize,
-            "Check exact fees and the per-address change script.");
-        var unsigned = PSBT.Parse(draft.GetProperty("psbt").GetString()!, network);
-        foreach (var input in unsigned.Inputs)
-        {
-            var coin = coins.Single(coin => coin.vout == input.PrevOut.N);
-            var path = input.GetHashcoverPaths().Single();
-            if (pq)
-            {
-                using var key = keys.Shrincs(coin.branch, coin.index);
-                input.SignHashcover(path, key);
-            }
-            else
-            {
-                using var key = keys.Schnorr(coin.branch, coin.index);
-                input.SignHashcover(path, key);
-            }
-        }
-        Require(Ok(Payment("importPsbt", address, 115_000, mode, coins, unsigned.ToBase64())),
-            "Accept partial signatures from the distinct address keys.");
-        var imported = Payment("importPsbt", address, 115_000, mode, coins, signed.GetProperty("psbt").GetString());
-        Require(Ok(imported) && imported.GetProperty("hex").GetString() == tx.ToHex(),
-            "Accept the finalized v2 PSBT for the same payment.");
-        Require(!Ok(Payment("sign", address, 115_000, mode, [coins[0] with { index = 11 }, coins[1], coins[2]])),
-            "Reject a neighboring address index even on the same branch.");
-        Console.WriteLine($"Canopy v2 {mode}: three inputs, {vsize} vB, {vsize * 2} sats fee.");
+        int maxVsize = reviewed.GetProperty("vsize").GetInt32();
+        var prevouts = tx.Inputs.Select(input =>
+            Transaction.Parse(coins.Single(c => c.txid == input.PrevOut.Hash.ToString()).raw!, network)
+                .Outputs[input.PrevOut.N]).ToArray();
+        Require(tx.Inputs.Select(item => item.WitScript.GetUnsafePush(0).Length).SequenceEqual(sizes) &&
+            tx.Outputs.Count == 2 && vsize <= maxVsize && VerifyInputs(tx, prevouts), "Verify compact sizes and inputs.");
+        Require(signed.GetProperty("vsize").GetInt32() == vsize &&
+            signed.GetProperty("weight").GetInt32() == WalletInspection.TransactionWeight(tx) &&
+            signed.GetProperty("fee").GetInt64() == maxVsize * 2, "Check actual weight and the approved fee.");
+        int calls = store.Calls;
+        var imported = Pay("importPsbt", mode, coins, store, psbt);
+        Require(Ok(imported) && imported.GetProperty("hex").GetString() == hex &&
+            imported.GetProperty("vsize").GetInt32() == vsize && calls == store.Calls, "Import without allocating again.");
+        Require(!Ok(Pay("importPsbt", mode, coins, psbt: psbt, amount: 25_001)), "Reject a changed compact payment.");
+        var altered = PSBT.Parse(psbt, network);
+        var witness = altered.Inputs[0].FinalScriptWitness!;
+        var stack = Enumerable.Range(0, witness.PushCount).Select(j => witness.GetUnsafePush(j).ToArray()).ToArray();
+        stack[0] = [.. stack[0], 1];
+        altered.Inputs[0].FinalScriptWitness = new WitScript(stack);
+        Require(!Ok(Pay("importPsbt", mode, coins, psbt: altered.ToBase64())), "Reject an explicit sighash.");
+        Console.WriteLine($"Compact {mode}, {coins.Length} inputs, {vsize} vB, {maxVsize * 2} sats.");
         vectors.Add(new
         {
-            mode, transaction = tx.ToHex(),
-            prevouts = prevouts.Select(output => Convert.ToHexStringLower(output.ToBytes())).ToArray()
+            mode, hex, vsize, maxVsize, psbt, unsigned, address, coins, changeIndex,
+            inputs = coins.Select(c => new { c.branch, c.index }),
+            prevouts = prevouts.Select(output => Convert.ToHexStringLower(output.ToBytes()))
         });
+        return signed;
     }
-
-    Call(new { op = "lock" });
-    Require(Call(new { op = "restore", words, profile }).GetProperty("id").GetString() == id &&
-        Addresses(0, 10, 2).SequenceEqual(receive) && Addresses(1, 0, 2).SequenceEqual(change),
-        "A seed and its selected profile restore identical per-address receive and change keys.");
-    return new { id, firstReceive, receive, change, coins, vectors };
 }
 
-static object VerifyHybridWallet(string words, string legacyId, string address, Funding legacyCoin)
+static void VerifyPaths(string words, string address, List<object> vectors)
 {
-    const string profile = "v3";
-    const long amount = 115_000;
+    const string combined = "schnorr-p521-shrincs";
+    const long amount = 25_000;
     var network = Bitcoin.Instance.Shrincsnet;
-    var v2 = Call(new { op = "restore", words, profile = "v2" });
-    string v2Cache = Call(new { op = "addresses", branch = 0, start = 0, count = 1 }).GetProperty("cache").GetString()!;
-    var opened = Call(new { op = "restore", words, profile });
-    Require(Ok(opened), "Restore Canopy v3 from the public fixture.");
-    string id = opened.GetProperty("id").GetString()!;
-    Require(id != legacyId && id != v2.GetProperty("id").GetString() &&
-        opened.GetProperty("profile").GetString() == profile && !opened.TryGetProperty("words", out _),
-        "Canopy v3 uses a distinct wallet identity.");
+    void Reopen() => Require(Ok(Call(new { op = "restore", words, profile = SignetKeys.Profile })), "Open the Hashstone wallet.");
+    Reopen();
 
-    var rows = VerifyRecoveryProfile(words, profile);
-    string[] expected = rows.Select(row => row.GetProperty("address").GetString()!).ToArray();
-    string[] receive = expected[1..3];
-    string[] change = expected[3..];
-    Require(Addresses(0, 0, 1)[0] == expected[0] && Addresses(0, 10, 2).SequenceEqual(receive) &&
-        Addresses(1, 0, 2).SequenceEqual(change), "Hybrid address batches reproduce the recovery vectors.");
-    var schnorrKeys = new HashSet<string>();
-    var shrincsKeys = new HashSet<string>();
-    foreach (var row in rows)
-    {
-        int branch = row.GetProperty("branch").GetInt32();
-        int index = row.GetProperty("index").GetInt32();
-        var tree = Call(new { op = "tree", branch, index });
-        var leaves = tree.GetProperty("leaves").EnumerateArray().ToArray();
-        var root = new uint256(Convert.FromHexString(tree.GetProperty("root").GetString()!));
-        Require(leaves.Length == 2 && leaves[0].GetProperty("name").GetString() == "Schnorr" &&
-            leaves[1].GetProperty("name").GetString() == "Schnorr + SHRINCS" &&
-            leaves[1].GetProperty("opcodes").EnumerateArray().Select(op => op.GetProperty("name").GetString())
-                .SequenceEqual(["OP_PUSHBYTES_32", "OP_CHECKSIGVERIFY", "OP_PUSHBYTES_48", "OP_CHECKSHRINCS"]),
-            "The tree inspection describes both leaves and hybrid opcodes.");
-        foreach (var displayed in leaves)
-        {
-            var leaf = new TapScript(Script.FromHex(displayed.GetProperty("script").GetString()!),
-                (TapLeafVersion)displayed.GetProperty("version").GetInt32());
-            byte[] control = Convert.FromHexString(displayed.GetProperty("control").GetString()!);
-            Require(control.Length == 33 && P2MRControlBlock.Parse(control).VerifyCommitment(leaf, root),
-                "Both depth-one proofs commit to the v3 P2MR output.");
-        }
-        string normal = row.GetProperty("schnorrScript").GetString()!;
-        string hybrid = row.GetProperty("shrincsScript").GetString()!;
-        Require(hybrid.Length == 168 && schnorrKeys.Add(normal[2..66]) && schnorrKeys.Add(hybrid[2..66]) &&
-            shrincsKeys.Add(hybrid[70..^2]), "Every address has distinct ordinary, hybrid Schnorr, and SHRINCS keys.");
-    }
+    var tree = Call(new { op = "tree", branch = 0, index = 0 });
+    string receive = tree.GetProperty("address").GetString()!;
+    var leaves = tree.GetProperty("leaves").EnumerateArray().ToArray();
+    string[] scripts = leaves.Select(leaf => leaf.GetProperty("script").GetString()!).ToArray();
+    string[] hashes = leaves.Select(leaf => leaf.GetProperty("hash").GetString()!).ToArray();
+    Require(leaves.Select(leaf => leaf.GetProperty("name").GetString())
+            .SequenceEqual(["Schnorr", "P-521", "SHRINCS", "Schnorr + P-521 + SHRINCS"]) &&
+        scripts.Select(script => script.Length / 2).SequenceEqual([34, 68, 50, 152]) &&
+        leaves[1].GetProperty("opcodes").EnumerateArray().Select(op => op.GetProperty("name").GetString())
+            .SequenceEqual(["OP_PUSHBYTES_66", "OP_CHECKSIG"]) &&
+        leaves[3].GetProperty("opcodes").EnumerateArray().Select(op => op.GetProperty("name").GetString())
+            .SequenceEqual(["OP_PUSHBYTES_32", "OP_CHECKSIGVERIFY", "OP_PUSHBYTES_66", "OP_CHECKSIGVERIFY",
+                "OP_PUSHBYTES_48", "OP_CHECKSIG"]),
+        "Canopy commits to one leaf per algorithm and one leaf that needs all three.");
+    Require(leaves[3].GetProperty("opcodes").EnumerateArray().Where(op => op.TryGetProperty("role", out _))
+            .Select(op => op.GetProperty("role").GetString())
+            .SequenceEqual(["Schnorr public key", "P-521 public key", "SHRINCS public key"]),
+        "The tree inspection names every key in the combined leaf.");
 
-    CheckAddressCache(words, profile, expected[0], change[0]);
-    var v3Cache = Call(new { op = "addresses", branch = 0, start = 0, count = 1, cache = v2Cache });
-    Require(v3Cache.GetProperty("addresses")[0].GetString() == expected[0] &&
-        v3Cache.GetProperty("cache").GetString() != v2Cache, "A fresh v3 wallet cannot load another profile's public keys.");
+    string[] single = [scripts[0][2..66], scripts[1][2..134], scripts[2][2..98]];
+    string[] separate = [scripts[3][2..66], scripts[3][70..202], scripts[3][206..302]];
+    Require(single.Concat(separate).Distinct().Count() == 6,
+        "The combined leaf has its own three keys, so spending it reveals none of the single-key leaves.");
 
-    var watch = Call(new { op = "watch", receiveCount = 1, changeCount = 2 });
-    string[] descriptors = watch.GetProperty("receiveDescriptor").GetString()!.Split('\n')
-        .Concat(watch.GetProperty("changeDescriptor").GetString()!.Split('\n')).ToArray();
-    var watchRows = new[] { rows[0], rows[3], rows[4] };
-    Require(descriptors.Length == watchRows.Length, "Watch export covers the requested receive and change ranges.");
-    foreach (var (descriptor, row) in descriptors.Zip(watchRows))
-    {
-        string normal = row.GetProperty("schnorrScript").GetString()!;
-        string hybrid = row.GetProperty("shrincsScript").GetString()!;
-        var parsed = HashcoverDescriptor.Parse(descriptor, network);
-        Require(descriptor.StartsWith($"mr({{pk({normal[2..66]}),raw({hybrid})}})#", StringComparison.Ordinal) &&
-            !parsed.IsRanged && parsed.Derive().GetAddress(network).ToString() == row.GetProperty("address").GetString(),
-            "The checksummed raw hybrid watch descriptor reproduces the P2MR address.");
-    }
+    static P2MRSpendInfo Node(string hash) => P2MRSpendInfo.FromHiddenNode(new uint256(Convert.FromHexString(hash)));
+    var expectedRoot = P2MRSpendInfo.Combine(
+        P2MRSpendInfo.Combine(Node(hashes[0]), Node(hashes[1])),
+        P2MRSpendInfo.Combine(Node(hashes[2]), Node(hashes[3]))).MerkleRoot;
+    Require(Convert.ToHexStringLower(expectedRoot.ToBytes()) == tree.GetProperty("root").GetString() &&
+        leaves.All(leaf => P2MRControlBlock.Parse(Convert.FromHexString(leaf.GetProperty("control").GetString()!))
+            .VerifyCommitment(new TapScript(Script.FromHex(leaf.GetProperty("script").GetString()!), TapLeafVersion.C2), expectedRoot)),
+        "Every leaf proves membership in the same balanced tree.");
+
+    var derivation = tree.GetProperty("derivation");
+    var combinedPaths = derivation.GetProperty("combined");
+    Require(derivation.GetProperty("schnorrPath").GetString() == "m/1212433201'/1'/0'/1858'/0/0" &&
+        derivation.GetProperty("p521Path").GetString() == "m/1212433201'/1'/4'/1858'/0/0" &&
+        derivation.GetProperty("shrincsPath").GetString() == "m/360'/1'/1858'/0'/0'" &&
+        combinedPaths.GetProperty("schnorrPath").GetString() == "m/1212433201'/1'/0'/1859'/0/0" &&
+        combinedPaths.GetProperty("p521Path").GetString() == "m/1212433201'/1'/4'/1859'/0/0" &&
+        combinedPaths.GetProperty("shrincsPath").GetString() == "m/360'/1'/1859'/0'/0'",
+        "The inspector reports both sets of derivation paths.");
+    string descriptor = Call(new { op = "watch", addresses = new[] { new { branch = 0, index = 0 } } })
+        .GetProperty("descriptors")[0].GetProperty("descriptor").GetString()!;
+    Require(descriptor.StartsWith($"mr({{{{hidden({hashes[0]}),hidden({hashes[1]})}},{{hidden({hashes[2]}),hidden({hashes[3]})}}}})#",
+            StringComparison.Ordinal) &&
+        HashcoverDescriptor.Parse(descriptor, network).Derive().GetAddress(network).ToString() == receive,
+        "The watch-only export follows the address without publishing any of its keys.");
 
     var funding = network.CreateTransaction();
-    funding.Inputs.Add(new OutPoint(uint256.One, 53));
-    funding.Outputs.Add(Money.Satoshis(55_000), WalletApi.Destination(receive[0]));
-    funding.Outputs.Add(Money.Satoshis(45_000), WalletApi.Destination(receive[1]));
-    funding.Outputs.Add(Money.Satoshis(55_000), WalletApi.Destination(change[0]));
-    funding.Outputs.Add(Money.Satoshis(1_000), WalletApi.Destination(expected[0]));
-    string txid = funding.GetHash().ToString();
-    string raw = funding.ToHex();
-    Funding[] coins = [new(txid, 0, 55_000, 0, 10, raw), new(txid, 1, 45_000, 0, 11, raw), new(txid, 2, 55_000, 1, 0, raw)];
-    Funding[] selectable = [.. coins, new(txid, 3, 1_000, 0, 0, raw)];
-    Require(!Ok(Payment("quote", address, amount, "shrincs", coins)) &&
-        !Ok(Payment("sign", address, 25_000, "schnorr", [legacyCoin])),
-        "Canopy v3 rejects the SHRINCS-only mode and legacy funding.");
-    Require(Payment("quote", address, 0, "schnorr", selectable).GetProperty("inputs").GetInt32() == 4 &&
-        Payment("quote", address, 0, "hybrid", selectable).GetProperty("inputs").GetInt32() == 3 &&
-        Payment("quote", address, 0, "hybrid", selectable, exactInputs: true).GetProperty("inputs").GetInt32() == 4,
-        "Send max excludes an uneconomic hybrid input and honors exact coin selection.");
+    funding.Inputs.Add(new OutPoint(uint256.One, 56));
+    funding.Outputs.Add(Money.Satoshis(55_000), WalletApi.Destination(receive));
+    Funding[] coins = [new(funding.GetHash().ToString(), 0, 55_000, 0, 0, funding.ToHex())];
+    var changeScript = WalletApi.Destination(Call(new { op = "addresses", branch = 1, start = 1, count = 1 })
+        .GetProperty("addresses")[0].GetString()!);
+    Require(!Ok(Payment("quote", address, amount, "p521-shrincs", coins)) &&
+        !Ok(Payment("quote", address, amount, "schnorr-shrincs", coins)),
+        "Canopy has no two-of-three leaf.");
 
-    using var keys = new SignetKeys(new Mnemonic(words, Wordlist.English), profile);
-    var vectors = new List<object>();
-    foreach (string mode in new[] { "schnorr", "hybrid" })
+    using var keys = new SignetKeys(new Mnemonic(words, Wordlist.English));
+    foreach (var (mode, leaf, signers, sizes, expectedWeight) in new (string, string, string[], int[], int)[]
     {
-        bool isHybrid = mode == "hybrid";
-        int[] witnessSizes = isHybrid ? [5777, 64, 84, 33] : [64, 34, 33];
-        var quote = Payment("quote", address, amount, mode, coins.Select(coin => coin with { raw = null }).ToArray());
-        var draft = Payment("exportPsbt", address, amount, mode, coins);
-        var signed = Payment("sign", address, amount, mode, coins);
-        Require(Ok(quote) && Ok(draft) && Ok(signed), $"Quote, export, and sign with the v3 {mode} path.");
-        foreach (string field in new[] { "amount", "fee", "total", "change", "vsize", "weight", "inputs", "selected" })
-            Require(quote.GetProperty(field).GetRawText() == signed.GetProperty(field).GetRawText() &&
-                draft.GetProperty(field).GetRawText() == signed.GetProperty(field).GetRawText(),
-                $"The v3 {mode} quote and PSBT must match the signed transaction on {field}.");
-        var transaction = Transaction.Parse(signed.GetProperty("hex").GetString()!, network);
-        var prevouts = transaction.Inputs.Select(input => funding.Outputs[input.PrevOut.N]).ToArray();
-        int weight = 3 * transaction.GetSerializedSize(TransactionOptions.None) + transaction.GetSerializedSize(TransactionOptions.Witness);
-        int vsize = (weight + 3) / 4;
-        Require(weight == (isHybrid ? 18_725 : 1_235) && transaction.GetVirtualSize() == vsize &&
-            signed.GetProperty("weight").GetInt32() == weight && signed.GetProperty("vsize").GetInt32() == vsize &&
-            transaction.Outputs[1].ScriptPubKey == WalletApi.Destination(change[1]) &&
-            155_000 - transaction.TotalOut.Satoshi == vsize * 2,
-            "Both v3 paths use exact weight and fees and the v3 change address.");
-        Require(prevouts.Length == 3 && VerifyInputs(transaction, prevouts) && transaction.Inputs.All(input =>
-                WitnessPushes(input.WitScript).Select(push => push.Length).SequenceEqual(witnessSizes)),
-            "The interpreter accepts each signature and the expected v3 witness layout.");
-
-        string[] prevoutScripts = prevouts.Select(prevout => prevout.ScriptPubKey.ToHex()).ToArray();
-        var inspected = Call(new { op = "inspect", hex = transaction.ToHex(), prevoutScripts });
-        string[] witnessRoles = isHybrid
-            ? ["SHRINCS signature", "Schnorr signature", "Tapscript", "Control block"]
-            : ["Schnorr signature", "Tapscript", "Control block"];
-        Require(Ok(inspected) && inspected.GetProperty("weight").GetInt32() == weight &&
-            inspected.GetProperty("inputDetails").EnumerateArray().All(input =>
-                input.GetProperty("path").GetString() == "p2mr-script" &&
-                input.GetProperty("witness").EnumerateArray().Select(push => push.GetString()!.Length / 2)
-                    .SequenceEqual(witnessSizes) &&
-                input.GetProperty("witnessRoles").EnumerateArray().Select(role => role.GetString()).SequenceEqual(witnessRoles) &&
-                input.GetProperty("leaf").GetProperty("name").GetString() == (isHybrid ? "Schnorr + SHRINCS" : "Schnorr")),
-            "Transaction inspection labels the committed v3 path and each witness element.");
-
-        string signedBase64 = signed.GetProperty("psbt").GetString()!;
-        var imported = Payment("importPsbt", address, amount, mode, coins, signedBase64);
-        Require(Ok(imported) && imported.GetProperty("hex").GetString() == transaction.ToHex(),
-            "Import the finalized PSBT for the same reviewed v3 path.");
-        Require(!Ok(Payment("importPsbt", address, amount + 1, mode, coins, signedBase64)) &&
-            !Ok(Payment("importPsbt", address, amount, isHybrid ? "schnorr" : "hybrid", coins, signedBase64)),
-            "Reject a changed v3 payment or signing path.");
-        string draftBase64 = draft.GetProperty("psbt").GetString()!;
-        Require(!Ok(Payment("importPsbt", address, amount, mode, coins, draftBase64)), "Reject an unsigned v3 PSBT.");
-        if (isHybrid)
-        {
-            foreach (var mutate in new Func<byte[][], byte[][]>[]
-            {
-                pushes => { pushes[0][1] ^= 1; return pushes; },
-                pushes => { pushes[1][1] ^= 1; return pushes; },
-                pushes => pushes[1..],
-                pushes => [pushes[0], .. pushes[2..]],
-                pushes => [pushes[1], pushes[0], .. pushes[2..]],
-            })
-            {
-                var corrupted = PSBT.Parse(signedBase64, network);
-                var input = corrupted.Inputs[0];
-                input.FinalScriptWitness = new WitScript(mutate(WitnessPushes(input.FinalScriptWitness!)));
-                Require(!VerifyInputs(corrupted.ExtractTransaction(), prevouts) &&
-                    !Ok(Payment("importPsbt", address, amount, mode, coins, corrupted.ToBase64())),
-                    "Reject corrupt, missing, or reordered signatures in the hybrid witness.");
-            }
-        }
-
-        var partial = PSBT.Parse(draftBase64, network);
-        var shrincsOnly = PSBT.Parse(draftBase64, network);
-        foreach (var input in partial.Inputs)
-        {
-            var coin = coins.Single(coin => coin.vout == input.PrevOut.N);
-            var path = input.GetHashcoverPaths().Single();
-            using var schnorr = isHybrid ? keys.HybridSchnorr(coin.branch, coin.index) : keys.Schnorr(coin.branch, coin.index);
-            input.SignHashcover(path, schnorr);
-            if (isHybrid)
-            {
-                using var shrincs = keys.Shrincs(coin.branch, coin.index);
-                var pqSignature = input.SignHashcover(path, shrincs);
-                var pqField = input.Unknown.Single(entry => entry.Value.AsSpan().SequenceEqual(pqSignature.ToBytes()));
-                shrincsOnly.Inputs[(int)input.Index].Unknown.Add(pqField.Key, pqField.Value);
-            }
-        }
-        Require(Ok(Payment("importPsbt", address, amount, mode, coins, partial.ToBase64())),
-            "Finalize a v3 PSBT from every required partial signature.");
-        if (isHybrid)
-        {
-            var pqField = partial.Inputs[0].Unknown.Single(entry => entry.Value.Length == 5777);
-            Require(partial.Inputs[0].Unknown.Remove(pqField.Key) &&
-                !Ok(Payment("importPsbt", address, amount, mode, coins, partial.ToBase64())) &&
-                !Ok(Payment("importPsbt", address, amount, mode, coins, shrincsOnly.ToBase64())),
-                "Reject a hybrid partial PSBT whenever a required SHRINCS or Schnorr signature is missing.");
-            foreach (var input in shrincsOnly.Inputs)
-            {
-                var coin = coins.Single(coin => coin.vout == input.PrevOut.N);
-                using var ordinaryKey = keys.Schnorr(coin.branch, coin.index);
-                input.SignHashcover(input.GetHashcoverPaths().Single(), ordinaryKey);
-            }
-            Require(!Ok(Payment("importPsbt", address, amount, mode, coins, shrincsOnly.ToBase64())),
-                "A valid ordinary Schnorr signature cannot replace the distinct hybrid Schnorr key.");
-        }
-        Console.WriteLine($"Canopy v3 {mode}: three inputs, {weight} WU, {vsize} vB, {vsize * 2} sats fee.");
-        vectors.Add(new
-        {
-            mode, transaction = transaction.ToHex(),
-            prevouts = prevouts.Select(output => Convert.ToHexStringLower(output.ToBytes())).ToArray()
-        });
-    }
-    return new { id, firstReceive = expected[0], receive, change, coins, vectors };
-
-    static byte[][] WitnessPushes(WitScript script) =>
-        Enumerable.Range(0, script.PushCount).Select(index => script.GetUnsafePush(index).ToArray()).ToArray();
-}
-
-static object VerifyHashstoneWallet(string words, string legacyId, string address, Funding legacyCoin)
-{
-    const string profile = "v4";
-    const long amount = 115_000;
-    var network = Bitcoin.Instance.Shrincsnet;
-    var v3 = Call(new { op = "restore", words, profile = "v3" });
-    string v3Cache = Call(new { op = "addresses", branch = 0, start = 0, count = 1 }).GetProperty("cache").GetString()!;
-    var opened = Call(new { op = "restore", words, profile });
-    Require(Ok(opened), "Restore Canopy v4 from the public fixture.");
-    string id = opened.GetProperty("id").GetString()!;
-    Require(id != legacyId && id != v3.GetProperty("id").GetString() &&
-        opened.GetProperty("profile").GetString() == profile && !opened.TryGetProperty("words", out _),
-        "Canopy v4 uses a distinct wallet identity.");
-
-    var rows = VerifyRecoveryProfile(words, profile);
-    string[] expected = rows.Select(row => row.GetProperty("address").GetString()!).ToArray();
-    string[] receive = expected[1..3];
-    string[] change = expected[3..];
-    Require(Addresses(0, 0, 1)[0] == expected[0] && Addresses(0, 10, 2).SequenceEqual(receive) &&
-        Addresses(1, 0, 2).SequenceEqual(change), "Hashstone address batches reproduce the recovery vectors.");
-
-    var schnorrKeys = new HashSet<string>();
-    var p521Keys = new HashSet<string>();
-    var shrincsKeys = new HashSet<string>();
-    foreach (var row in rows)
-    {
-        int branch = row.GetProperty("branch").GetInt32();
-        int index = row.GetProperty("index").GetInt32();
-        var tree = Call(new { op = "tree", branch, index });
-        var leaves = tree.GetProperty("leaves").EnumerateArray().ToArray();
-        var root = new uint256(Convert.FromHexString(tree.GetProperty("root").GetString()!));
-        Require(leaves.Length == 2 && leaves[0].GetProperty("name").GetString() == "Schnorr" &&
-            leaves[1].GetProperty("name").GetString() == "P-521 + SHRINCS" &&
-            leaves[1].GetProperty("opcodes").EnumerateArray().Select(op => op.GetProperty("name").GetString())
-                .SequenceEqual(["OP_PUSHBYTES_66", "OP_CHECKSIGVERIFY", "OP_PUSHBYTES_48", "OP_CHECKSHRINCS"]),
-            "The tree inspection describes both leaves and Hashstone opcodes.");
-        foreach (var displayed in leaves)
-        {
-            var leaf = new TapScript(Script.FromHex(displayed.GetProperty("script").GetString()!),
-                (TapLeafVersion)displayed.GetProperty("version").GetInt32());
-            byte[] control = Convert.FromHexString(displayed.GetProperty("control").GetString()!);
-            Require(control.Length == 33 && P2MRControlBlock.Parse(control).VerifyCommitment(leaf, root),
-                "Both depth-one proofs commit to the v4 P2MR output.");
-        }
-        var derivation = tree.GetProperty("derivation");
-        Require(derivation.GetProperty("profile").GetString() == "Canopy v4" &&
-            derivation.GetProperty("p521Path").GetString() == row.GetProperty("p521Path").GetString() &&
-            !derivation.TryGetProperty("hybridSchnorrPath", out _),
-            "The tree inspection reports the v4 BIP32, libp521/v4, and SHRINCS paths.");
-        string normal = row.GetProperty("schnorrScript").GetString()!;
-        string hybrid = row.GetProperty("shrincsScript").GetString()!;
-        Require(hybrid.Length == 236 && schnorrKeys.Add(normal[2..66]) && p521Keys.Add(hybrid[2..134]) &&
-            shrincsKeys.Add(hybrid[138..^2]) &&
-            P521PublicKey.TryCreate(Convert.FromHexString(hybrid[2..134]), out _),
-            "Every address has distinct ordinary Schnorr, P-521, and SHRINCS keys.");
-    }
-
-    var v4WithV3Cache = Call(new { op = "addresses", branch = 0, start = 0, count = 1, cache = v3Cache });
-    Require(v4WithV3Cache.GetProperty("addresses")[0].GetString() == expected[0] &&
-        v4WithV3Cache.GetProperty("cache").GetString() != v3Cache,
-        "A fresh v4 wallet cannot load another profile's public keys.");
-    CheckAddressCache(words, profile, expected[0], change[0]);
-
-    var watch = Call(new { op = "watch", receiveCount = 1, changeCount = 2 });
-    string[] descriptors = watch.GetProperty("receiveDescriptor").GetString()!.Split('\n')
-        .Concat(watch.GetProperty("changeDescriptor").GetString()!.Split('\n')).ToArray();
-    var watchRows = new[] { rows[0], rows[3], rows[4] };
-    Require(descriptors.Length == watchRows.Length, "Watch export covers the requested receive and change ranges.");
-    foreach (var (descriptor, row) in descriptors.Zip(watchRows))
-    {
-        string normal = row.GetProperty("schnorrScript").GetString()!;
-        string hybrid = row.GetProperty("shrincsScript").GetString()!;
-        var parsed = HashcoverDescriptor.Parse(descriptor, network);
-        Require(descriptor.StartsWith($"mr({{pk({normal[2..66]}),raw({hybrid})}})#", StringComparison.Ordinal) &&
-            !parsed.IsRanged && parsed.Derive().GetAddress(network).ToString() == row.GetProperty("address").GetString(),
-            "The checksummed raw Hashstone watch descriptor reproduces the P2MR address.");
-    }
-
-    var funding = network.CreateTransaction();
-    funding.Inputs.Add(new OutPoint(uint256.One, 54));
-    funding.Outputs.Add(Money.Satoshis(55_000), WalletApi.Destination(receive[0]));
-    funding.Outputs.Add(Money.Satoshis(45_000), WalletApi.Destination(receive[1]));
-    funding.Outputs.Add(Money.Satoshis(55_000), WalletApi.Destination(change[0]));
-    funding.Outputs.Add(Money.Satoshis(1_000), WalletApi.Destination(expected[0]));
-    string txid = funding.GetHash().ToString();
-    string raw = funding.ToHex();
-    Funding[] coins = [new(txid, 0, 55_000, 0, 10, raw), new(txid, 1, 45_000, 0, 11, raw), new(txid, 2, 55_000, 1, 0, raw)];
-    Funding[] selectable = [.. coins, new(txid, 3, 1_000, 0, 0, raw)];
-    var invalidMode = Call(new { op = "quote", address, amount, mode = "shrincs", changeIndex = 1, rate = 2, coins });
-    Require(!Ok(invalidMode) && invalidMode.GetProperty("error").GetString()!.Contains("P-521 + SHRINCS"),
-        "Canopy v4 rejects the SHRINCS-only mode with Hashstone guidance.");
-    Require(!Ok(Payment("sign", address, 25_000, "schnorr", [legacyCoin])),
-        "Canopy v4 rejects legacy funding.");
-    Require(Payment("quote", address, 0, "schnorr", selectable).GetProperty("inputs").GetInt32() == 4 &&
-        Payment("quote", address, 0, "hybrid", selectable).GetProperty("inputs").GetInt32() == 3 &&
-        Payment("quote", address, 0, "hybrid", selectable, exactInputs: true).GetProperty("inputs").GetInt32() == 4,
-        "Send max excludes an uneconomic Hashstone input and honors exact coin selection.");
-
-    using var keys = new SignetKeys(new Mnemonic(words, Wordlist.English), profile);
-    var vectors = new List<object>();
-    foreach (string mode in new[] { "schnorr", "hybrid" })
-    {
-        bool isHybrid = mode == "hybrid";
-        int[] witnessSizes = isHybrid ? [5777, 132, 118, 33] : [64, 34, 33];
-        var quote = Payment("quote", address, amount, mode, coins.Select(coin => coin with { raw = null }).ToArray());
-        var draft = Payment("exportPsbt", address, amount, mode, coins);
-        var signed = Payment("sign", address, amount, mode, coins);
-        Require(Ok(quote) && Ok(draft) && Ok(signed), $"Quote, export, and sign with the v4 {mode} path.");
-        foreach (string field in new[] { "amount", "fee", "total", "change", "vsize", "weight", "inputs", "selected" })
-            Require(quote.GetProperty(field).GetRawText() == signed.GetProperty(field).GetRawText() &&
-                draft.GetProperty(field).GetRawText() == signed.GetProperty(field).GetRawText(),
-                $"The v4 {mode} quote and PSBT must match the signed transaction on {field}.");
-        var transaction = Transaction.Parse(signed.GetProperty("hex").GetString()!, network);
-        var prevouts = transaction.Inputs.Select(input => funding.Outputs[input.PrevOut.N]).ToArray();
-        int weight = 3 * transaction.GetSerializedSize(TransactionOptions.None) + transaction.GetSerializedSize(TransactionOptions.Witness);
-        int vsize = (weight + 3) / 4;
-        Require(weight == (isHybrid ? 19_031 : 1_235) && transaction.GetVirtualSize() == vsize &&
-            signed.GetProperty("weight").GetInt32() == weight && signed.GetProperty("vsize").GetInt32() == vsize &&
-            transaction.Outputs[1].ScriptPubKey == WalletApi.Destination(change[1]) &&
-            155_000 - transaction.TotalOut.Satoshi == vsize * 2,
-            "Both v4 paths use exact weight and fees and the v4 change address.");
-        Require(prevouts.Length == 3 && VerifyInputs(transaction, prevouts, WalletApi.HashstoneValidationFlags) &&
-            transaction.Inputs.All(input => WitnessPushes(input.WitScript).Select(push => push.Length).SequenceEqual(witnessSizes)),
-            "The Hashstone interpreter accepts each P-521/SHRINCS signature and the expected v4 witness layout.");
-
-        string[] prevoutScripts = prevouts.Select(prevout => prevout.ScriptPubKey.ToHex()).ToArray();
-        var inspected = Call(new { op = "inspect", hex = transaction.ToHex(), prevoutScripts });
-        string[] witnessRoles = isHybrid
-            ? ["SHRINCS signature", "P-521 signature", "Tapscript", "Control block"]
-            : ["Schnorr signature", "Tapscript", "Control block"];
-        Require(Ok(inspected) && inspected.GetProperty("weight").GetInt32() == weight &&
-            inspected.GetProperty("inputDetails").EnumerateArray().All(input =>
-                input.GetProperty("path").GetString() == "p2mr-script" &&
-                input.GetProperty("witness").EnumerateArray().Select(push => push.GetString()!.Length / 2)
-                    .SequenceEqual(witnessSizes) &&
-                input.GetProperty("witnessRoles").EnumerateArray().Select(role => role.GetString()).SequenceEqual(witnessRoles) &&
-                input.GetProperty("leaf").GetProperty("name").GetString() == (isHybrid ? "P-521 + SHRINCS" : "Schnorr")),
-            "Transaction inspection labels the committed v4 path and each witness element.");
-
-        string signedBase64 = signed.GetProperty("psbt").GetString()!;
-        var imported = Payment("importPsbt", address, amount, mode, coins, signedBase64);
-        Require(Ok(imported) && imported.GetProperty("hex").GetString() == transaction.ToHex(),
-            "Import the finalized PSBT for the same reviewed v4 path.");
-        Require(!Ok(Payment("importPsbt", address, amount + 1, mode, coins, signedBase64)) &&
-            !Ok(Payment("importPsbt", address, amount, isHybrid ? "schnorr" : "hybrid", coins, signedBase64)),
-            "Reject a changed v4 payment or signing path.");
-        string draftBase64 = draft.GetProperty("psbt").GetString()!;
-        Require(!Ok(Payment("importPsbt", address, amount, mode, coins, draftBase64)), "Reject an unsigned v4 PSBT.");
-        if (isHybrid)
-        {
-            foreach (var mutate in new Func<byte[][], byte[][]>[]
-            {
-                pushes => { pushes[0][1] ^= 1; return pushes; },
-                pushes => { pushes[1][1] ^= 1; return pushes; },
-                pushes => pushes[1..],
-                pushes => [pushes[0], .. pushes[2..]],
-                pushes => [pushes[1], pushes[0], .. pushes[2..]],
-            })
-            {
-                var corrupted = PSBT.Parse(signedBase64, network);
-                var input = corrupted.Inputs[0];
-                input.FinalScriptWitness = new WitScript(mutate(WitnessPushes(input.FinalScriptWitness!)));
-                Require(!VerifyInputs(corrupted.ExtractTransaction(), prevouts, WalletApi.HashstoneValidationFlags) &&
-                    !Ok(Payment("importPsbt", address, amount, mode, coins, corrupted.ToBase64())),
-                    "Reject corrupt, missing, or reordered signatures in the Hashstone witness.");
-            }
-        }
-
-        var partial = PSBT.Parse(draftBase64, network);
-        var p521Only = PSBT.Parse(draftBase64, network);
-        var shrincsOnly = PSBT.Parse(draftBase64, network);
-        foreach (var input in partial.Inputs)
-        {
-            var coin = coins.Single(coin => coin.vout == input.PrevOut.N);
-            var path = input.GetHashcoverPaths().Single();
-            if (isHybrid)
-            {
-                using var p521 = keys.P521(coin.branch, coin.index);
-                input.SignHashcover(path, p521);
-                p521Only.Inputs[(int)input.Index].SignHashcover(path, p521);
-                using var shrincs = keys.Shrincs(coin.branch, coin.index);
-                var pqSignature = input.SignHashcover(path, shrincs);
-                var pqField = input.Unknown.Single(entry => entry.Value.AsSpan().SequenceEqual(pqSignature.ToBytes()));
-                shrincsOnly.Inputs[(int)input.Index].Unknown.Add(pqField.Key, pqField.Value);
-            }
-            else
-            {
-                using var schnorr = keys.Schnorr(coin.branch, coin.index);
-                input.SignHashcover(path, schnorr);
-            }
-        }
-        Require(Ok(Payment("importPsbt", address, amount, mode, coins, partial.ToBase64())),
-            "Finalize a v4 PSBT from every required partial signature.");
-        if (isHybrid)
-        {
-            Require(!Ok(Payment("importPsbt", address, amount, mode, coins, p521Only.ToBase64())) &&
-                !Ok(Payment("importPsbt", address, amount, mode, coins, shrincsOnly.ToBase64())),
-                "Reject a v4 hybrid partial PSBT whenever a required P-521 or SHRINCS signature is missing.");
-            var shrincsField = partial.Inputs[0].Unknown.Single(entry => entry.Value.Length == 5777);
-            var p521Field = partial.Inputs[0].Unknown.Single(entry => entry.Value.Length == 132);
-            Require(partial.Inputs[0].Unknown.Remove(shrincsField.Key) &&
-                !Ok(Payment("importPsbt", address, amount, mode, coins, partial.ToBase64())),
-                "Reject a v4 hybrid PSBT with its SHRINCS signature removed.");
-            Require(partial.Inputs[0].Unknown.Remove(p521Field.Key) &&
-                !Ok(Payment("importPsbt", address, amount, mode, coins, partial.ToBase64())),
-                "Reject a v4 hybrid PSBT with its P-521 signature removed.");
-            var ordinaryInstead = PSBT.Parse(shrincsOnly.ToBase64(), network);
-            foreach (var input in ordinaryInstead.Inputs)
-            {
-                var coin = coins.Single(coin => coin.vout == input.PrevOut.N);
-                using var ordinaryKey = keys.Schnorr(coin.branch, coin.index);
-                input.SignHashcover(input.GetHashcoverPaths().Single(), ordinaryKey);
-            }
-            Require(!Ok(Payment("importPsbt", address, amount, mode, coins, ordinaryInstead.ToBase64())),
-                "A valid ordinary Schnorr signature cannot replace the P-521 key in a v4 hybrid leaf.");
-        }
-        Console.WriteLine($"Canopy v4 {mode}: three inputs, {weight} WU, {vsize} vB, {vsize * 2} sats fee.");
-        vectors.Add(new
-        {
-            mode, transaction = transaction.ToHex(),
-            prevouts = prevouts.Select(output => Convert.ToHexStringLower(output.ToBytes())).ToArray()
-        });
-    }
-    return new { id, firstReceive = expected[0], receive, change, coins, vectors };
-
-    static byte[][] WitnessPushes(WitScript script) =>
-        Enumerable.Range(0, script.PushCount).Select(index => script.GetUnsafePush(index).ToArray()).ToArray();
-}
-
-static object VerifyRegistryWallet(string words, string address, Funding legacyCoin)
-{
-    var restored = Call(new { op = "restore", words, profile = "v4" });
-    string id = restored.GetProperty("id").GetString()!;
-    Require(restored.GetProperty("registry").GetBoolean() && restored.GetProperty("policy").GetString() == "v4",
-        "Canopy v4 opens the policy-registry wallet.");
-    var policies = restored.GetProperty("policies").EnumerateArray().ToArray();
-    Require(policies.Select(policy => policy.GetProperty("id").GetString()).SequenceEqual(["v4", "v5", "v6", "v7"]) &&
-        policies.Single(policy => policy.GetProperty("active").GetBoolean()).GetProperty("id").GetString() == "v4",
-        "The registry exposes v4-v7 with v4 active by default.");
-
-    string Address(string policy, uint branch, uint index) => Call(new
-    {
-        op = "addresses", policy, branch, start = index, count = 1
-    }).GetProperty("addresses")[0].GetString()!;
-
-    var addresses = new Dictionary<string, string>();
-    var leafKeys = new HashSet<string>();
-    foreach (var policy in policies)
-    {
-        string policyId = policy.GetProperty("id").GetString()!;
-        var rotated = Call(new { op = "rotatePolicy", policy = policyId });
-        Require(Ok(rotated) && rotated.GetProperty("id").GetString() == id &&
-            rotated.GetProperty("profile").GetString() == "v4" && rotated.GetProperty("policy").GetString() == policyId &&
-            rotated.GetProperty("policies").EnumerateArray().Single(item => item.GetProperty("active").GetBoolean())
-                .GetProperty("id").GetString() == policyId,
-            "Rotating policy keeps the same wallet identity and changes only the active policy.");
-        addresses[policyId] = Address(policyId, 0, 10);
-        var tree = Call(new { op = "tree", branch = 0, index = 10, policy = policyId });
-        Require(tree.GetProperty("policy").GetString() == policyId, "Tree inspection reports the address policy.");
-        var leaves = tree.GetProperty("leaves").EnumerateArray().ToArray();
-        var derivation = tree.GetProperty("derivation");
-        Require(derivation.GetProperty("profile").GetString() == $"Canopy {policyId}", "Derivation metadata follows the policy.");
-        foreach (var leaf in leaves)
-        {
-            string script = leaf.GetProperty("script").GetString()!;
-            Require(leafKeys.Add(script), "Every policy and slot has distinct leaf material.");
-            Require(Convert.FromHexString(leaf.GetProperty("control").GetString()!).Length is 1 or 33,
-                "Single-leaf and two-leaf P2MR trees use the expected proof lengths.");
-        }
-        Require(tree.GetProperty("root").GetString() is { Length: 64 }, "The P2MR root is 32 bytes.");
-        if (policyId == "v5")
-        {
-            Require(leaves.Length == 1 && leaves[0].GetProperty("name").GetString() == "P-521 + SHRINCS" &&
-                Convert.FromHexString(leaves[0].GetProperty("control").GetString()!).Length == 1 &&
-                tree.GetProperty("root").GetString() == leaves[0].GetProperty("hash").GetString() &&
-                !derivation.TryGetProperty("schnorrPath", out _) && derivation.TryGetProperty("p521Path", out _),
-                "Canopy v5 is a single P-521 + SHRINCS leaf with no secp256k1 path.");
-        }
-        if (policyId == "v7")
-        {
-            Require(leaves.Length == 1 && leaves[0].GetProperty("name").GetString() == "Schnorr + SHRINCS" &&
-                Convert.FromHexString(leaves[0].GetProperty("control").GetString()!).Length == 1 &&
-                tree.GetProperty("root").GetString() == leaves[0].GetProperty("hash").GetString() &&
-                !derivation.TryGetProperty("p521Path", out _) && derivation.TryGetProperty("schnorrPath", out _),
-                "Canopy v7 is a single Schnorr + SHRINCS leaf with no NIST curve path.");
-        }
-        if (policyId == "v6")
-        {
-            Require(leaves.Length == 2 &&
-                leaves.Select(leaf => leaf.GetProperty("name").GetString()).OrderBy(name => name)
-                    .SequenceEqual(new[] { "P-521 + SHRINCS", "Schnorr + SHRINCS" }) &&
-                leaves.All(leaf => Convert.FromHexString(leaf.GetProperty("control").GetString()!).Length == 33) &&
-                derivation.TryGetProperty("schnorrPath", out _) && derivation.TryGetProperty("p521Path", out _),
-                "Canopy v6 commits to Schnorr + SHRINCS and P-521 + SHRINCS with no ECC-only or SHRINCS-only leaf.");
-        }
-        var descriptorReply = Call(new
-        {
-            op = "watch",
-            addresses = new[] { new { branch = 0, index = 10, policy = policyId } }
-        });
-        var descriptor = descriptorReply.GetProperty("descriptors")[0].GetProperty("descriptor").GetString()!;
-        Require(HashcoverDescriptor.Parse(descriptor, Bitcoin.Instance.Shrincsnet).Derive().GetAddress(Bitcoin.Instance.Shrincsnet).ToString() ==
-            addresses[policyId], "Policy-specific watch descriptors reconstruct the same address.");
-    }
-    Require(addresses.Values.Distinct().Count() == 4, "Each policy has an independent HD receive branch.");
-
-    Require(!Ok(Call(new { op = "rotatePolicy", policy = "v1" })), "The registry rejects legacy-only policies.");
-    Require(!Ok(Call(new { op = "restore", words, profile = "v2", policy = "v5" })),
-        "Legacy wallets reject registry-only policy selection.");
-
-    var funding = Bitcoin.Instance.Shrincsnet.CreateTransaction();
-    funding.Inputs.Add(new OutPoint(uint256.One, 55));
-    funding.Outputs.Add(Money.Satoshis(55_000), WalletApi.Destination(Address("v4", 0, 10)));
-    funding.Outputs.Add(Money.Satoshis(45_000), WalletApi.Destination(Address("v5", 0, 10)));
-    funding.Outputs.Add(Money.Satoshis(55_000), WalletApi.Destination(Address("v6", 0, 10)));
-    funding.Outputs.Add(Money.Satoshis(55_000), WalletApi.Destination(Address("v7", 0, 10)));
-    string fundingId = funding.GetHash().ToString();
-    string raw = funding.ToHex();
-    Funding[] coins =
-    [
-        new(fundingId, 0, 55_000, 0, 10, raw, "v4"),
-        new(fundingId, 1, 45_000, 0, 10, raw, "v5"),
-        new(fundingId, 2, 55_000, 0, 10, raw, "v6"),
-        new(fundingId, 3, 55_000, 0, 10, raw, "v7")
-    ];
-
-    Require(Ok(Call(new { op = "rotatePolicy", policy = "v6" })), "Rotate to the dual-hybrid vault.");
-    var mixedDraft = Payment("quote", address, 150_000, "hybrid", coins.Select(coin => coin with { raw = null }).ToArray(),
-        exactInputs: true, changePolicy: "v6");
-    Require(Ok(mixedDraft) && mixedDraft.GetProperty("inputs").GetInt32() == 4 &&
-        mixedDraft.GetProperty("changePolicy").GetString() == "v6" &&
-        mixedDraft.GetProperty("inputSpending").EnumerateArray().All(item =>
-            item.GetProperty("mode").GetString() == (item.GetProperty("policy").GetString() == "v7" ? "schnorr-shrincs" : "p521-shrincs")),
-        "Hybrid spend mode maps each input to its policy's hybrid leaf and keeps change on the active policy.");
-    var mixedSigned = Payment("sign", address, 150_000, "hybrid", coins, exactInputs: true, changePolicy: "v6");
-    Require(Ok(mixedSigned), "Sign a transaction mixing old and new policies.");
-    var mixedTx = Transaction.Parse(mixedSigned.GetProperty("hex").GetString()!, Bitcoin.Instance.Shrincsnet);
-    var mixedPrevouts = mixedTx.Inputs.Select(input => funding.Outputs[input.PrevOut.N]).ToArray();
-    Require(VerifyInputs(mixedTx, mixedPrevouts, WalletApi.HashstoneValidationFlags) &&
-        mixedTx.Outputs[1].ScriptPubKey == WalletApi.Destination(Address("v6", 1, 1)),
-        "Mixed-policy spend validates and sends change to the active policy.");
-    Require(Ok(Payment("importPsbt", address, 150_000, "hybrid", coins,
-        mixedSigned.GetProperty("psbt").GetString(), exactInputs: true, changePolicy: "v6")),
-        "Import the finalized mixed-policy PSBT.");
-    string[] mixedPrevoutScripts = mixedPrevouts.Select(prevout => prevout.ScriptPubKey.ToHex()).ToArray();
-    var inspected = Call(new { op = "inspect", hex = mixedTx.ToHex(), prevoutScripts = mixedPrevoutScripts });
-    Require(inspected.GetProperty("inputDetails").EnumerateArray().All(input =>
-        input.GetProperty("path").GetString() == "p2mr-script" &&
-        input.GetProperty("leaf").GetProperty("name").GetString() is "P-521 + SHRINCS" or "Schnorr + SHRINCS" &&
-        input.GetProperty("witnessRoles")[0].GetString() == "SHRINCS signature"),
-        "Witness inspection identifies both hybrid families.");
-
-    var p521Quote = Payment("quote", address, 120_000, "p521-shrincs", coins[..3], changePolicy: "v6");
-    Require(Ok(p521Quote) && p521Quote.GetProperty("inputSpending").EnumerateArray()
-        .All(item => item.GetProperty("mode").GetString() == "p521-shrincs"),
-        "Explicit P-521 + SHRINCS mode selects only that path.");
-    var noNistQuote = Payment("quote", address, 80_000, "schnorr-shrincs", coins[2..], changePolicy: "v6");
-    Require(Ok(noNistQuote) && noNistQuote.GetProperty("inputSpending").EnumerateArray()
-        .All(item => item.GetProperty("mode").GetString() == "schnorr-shrincs"),
-        "Explicit Schnorr + SHRINCS mode selects only that path.");
-    Require(Ok(Payment("quote", address, 20_000, "schnorr", [coins[0]], changePolicy: "v4")) &&
-        !Ok(Payment("quote", address, 20_000, "schnorr", [coins[1]], changePolicy: "v5")) &&
-        !Ok(Payment("quote", address, 20_000, "p521-shrincs", [coins[3]], changePolicy: "v7")) &&
-        !Ok(Payment("quote", address, 20_000, "shrincs", [coins[1]], changePolicy: "v5")),
-        "Each policy rejects unavailable spend paths.");
-    Require(Ok(Payment("quote", address, 0, "hybrid", coins.Select(coin => coin with { raw = null }).ToArray(), changePolicy: "v6")) &&
-        !Ok(Payment("quote", address, 0, "schnorr", coins.Select(coin => coin with { raw = null }).ToArray(), changePolicy: "v4")),
-        "Send maximum uses every compatible policy and rejects silent exclusion.");
-
-    var v5Signed = Payment("sign", address, 25_000, "p521-shrincs", [coins[1]], changePolicy: "v5");
-    Require(Ok(v5Signed), "Sign a Canopy v5 single-leaf spend.");
-    var v5Tx = Transaction.Parse(v5Signed.GetProperty("hex").GetString()!, Bitcoin.Instance.Shrincsnet);
-    Require(v5Tx.Inputs[0].WitScript.PushCount == 4 &&
-        v5Tx.Inputs[0].WitScript.GetUnsafePush(0).Length == ShrincsPublicKey.StatelessSignatureSize &&
-        v5Tx.Inputs[0].WitScript.GetUnsafePush(1).Length == P521PublicKey.SignatureSize &&
-        VerifyInputs(v5Tx, [funding.Outputs[1]], WalletApi.HashstoneValidationFlags) &&
-        v5Tx.Outputs[1].ScriptPubKey == WalletApi.Destination(Address("v5", 1, 1)),
-        "Canopy v5 uses the P-521 + SHRINCS single-leaf witness.");
-
-    var v7Signed = Payment("sign", address, 20_000, "schnorr-shrincs", [coins[3]], changePolicy: "v7");
-    Require(Ok(v7Signed), "Sign a Canopy v7 single-leaf spend.");
-    var v7Tx = Transaction.Parse(v7Signed.GetProperty("hex").GetString()!, Bitcoin.Instance.Shrincsnet);
-    Require(v7Tx.Inputs[0].WitScript.PushCount == 4 &&
-        v7Tx.Inputs[0].WitScript.GetUnsafePush(0).Length == ShrincsPublicKey.StatelessSignatureSize &&
-        v7Tx.Inputs[0].WitScript.GetUnsafePush(1).Length == 64 &&
-        VerifyInputs(v7Tx, [funding.Outputs[3]], WalletApi.LegacyValidationFlags) &&
-        v7Tx.Outputs[1].ScriptPubKey == WalletApi.Destination(Address("v7", 1, 1)),
-        "Canopy v7 uses the Schnorr + SHRINCS single-leaf witness.");
-
-    foreach (string mode in new[] { "schnorr-shrincs", "p521-shrincs" })
-    {
-        var signed = Payment("sign", address, 20_000, mode, [coins[2]], changePolicy: "v6");
-        Require(Ok(signed) && signed.GetProperty("inputSpending")[0].GetProperty("mode").GetString() == mode,
-            $"Canopy v6 can spend through {mode}.");
-        var tx = Transaction.Parse(signed.GetProperty("hex").GetString()!, Bitcoin.Instance.Shrincsnet);
-        Require(VerifyInputs(tx, [funding.Outputs[2]], WalletApi.HashstoneValidationFlags),
-            $"Canopy v6 {mode} validates under Hashstone rules.");
-    }
-
-    Require(Ok(Call(new { op = "rotatePolicy", policy = "v5" })) &&
-        Address("v5", 0, 0) == Call(new { op = "addresses", branch = 0, start = 0, count = 1 })
-            .GetProperty("addresses")[0].GetString(),
-        "After rotation the next receive address uses the new policy.");
-    var nextChange = Payment("sign", address, 25_000, "p521-shrincs", [coins[0]], changePolicy: "v5");
-    Require(Ok(nextChange) && Transaction.Parse(nextChange.GetProperty("hex").GetString()!, Bitcoin.Instance.Shrincsnet)
-        .Outputs[1].ScriptPubKey == WalletApi.Destination(Address("v5", 1, 1)),
-        "The next spend sends change to the newly active policy.");
-
-    var v5Cache = Call(new { op = "addresses", policy = "v5", branch = 0, start = 0, count = 1 });
-    string v5CacheText = v5Cache.GetProperty("cache").GetString()!;
-    Require(Convert.FromBase64String(v5CacheText).Length == ShrincsPublicKey.Size + P521PublicKey.Size + 32,
-        "Canopy v5 caches SHRINCS and P-521 keys independently.");
-    var v7Cache = Call(new { op = "addresses", policy = "v7", branch = 0, start = 0, count = 1 });
-    Require(Convert.FromBase64String(v7Cache.GetProperty("cache").GetString()!).Length == ShrincsPublicKey.Size + 32,
-        "Canopy v7 caches only its SHRINCS key.");
-    var crossPolicy = Call(new { op = "addresses", policy = "v6", branch = 0, start = 0, count = 1, cache = v5CacheText });
-    Require(crossPolicy.GetProperty("addresses")[0].GetString() == Address("v6", 0, 0) &&
-        crossPolicy.GetProperty("cache").GetString() != v5CacheText,
-        "A policy-specific cache cannot import another policy's key material.");
-
-    Require(!Ok(Payment("sign", address, 20_000, "schnorr-shrincs", [legacyCoin with { policy = "v2" }], changePolicy: "v6")),
-        "A registry wallet cannot spend a legacy funding output.");
-    var again = Call(new { op = "restore", words, profile = "v4", policy = "v6" });
-    Require(Ok(again) && again.GetProperty("id").GetString() == id && again.GetProperty("policy").GetString() == "v6" &&
-        Address("v6", 0, 10) == addresses["v6"],
-        "Restoring the same words and policy recovers the same wallet identity and policy addresses.");
-
-    var recoveryV5 = Call(new { op = "restore", words, profile = "v4", policy = "v5" });
-    var recoveryV5Address = Call(new { op = "addresses", policy = "v5", branch = 0, start = 0, count = 1 })
-        .GetProperty("addresses")[0].GetString();
-    Require(Ok(recoveryV5) && recoveryV5Address == Address("v5", 0, 0),
-        "Restoring v5 directly from the same words is deterministic.");
-
-    Console.WriteLine("Canopy policy registry: v4-v7 derivation, single-leaf and dual-hybrid trees, mixed-policy signing, explicit spend paths, rotation change routing, and PSBTs passed.");
-    return new
-    {
-        id, addresses, activeAfterRecovery = "v5", recoveryV5Address,
-        mixedTransaction = mixedTx.ToHex(),
-        mixedPrevouts = mixedPrevouts.Select(prevout => Convert.ToHexStringLower(prevout.ToBytes())).ToArray(),
-        v5Transaction = v5Tx.ToHex(),
-        v5Prevout = Convert.ToHexStringLower(funding.Outputs[1].ToBytes()),
-        v7Transaction = v7Tx.ToHex(),
-        v7Prevout = Convert.ToHexStringLower(funding.Outputs[3].ToBytes())
-    };
-}
-
-static void CheckAddressCache(string words, string profile, string receive, string change)
-{
-    var original = Call(new { op = "addresses", branch = 0, start = 0, count = 1 });
-    string cache = original.GetProperty("cache").GetString()!;
-    byte[] altered = Convert.FromBase64String(cache);
-    altered[0] ^= 1;
-    foreach (var (branch, supplied, expected) in new[]
-    {
-        (0, cache, receive),
-        (0, Convert.ToBase64String(altered), receive),
-        (1, cache, change)
+        ("schnorr", "Schnorr", ["Schnorr"], [64, 34, 65], 669),
+        ("p521", "P-521", ["P-521"], [132, 68, 65], 771),
+        ("shrincs", "SHRINCS", ["SHRINCS"], [5777, 50, 65], 6_400),
+        (combined, "Schnorr + P-521 + SHRINCS", ["SHRINCS", "P-521", "Schnorr"], [5777, 132, 64, 152, 65], 6_700)
     })
     {
-        Call(new { op = "lock" });
-        Require(Ok(Call(new { op = "restore", words, profile })), "Reopen before importing the public cache.");
-        var result = Call(new { op = "addresses", branch, start = 0, count = 1, cache = supplied });
-        Require(result.GetProperty("addresses")[0].GetString() == expected,
-            "The public cache cannot substitute a tampered or differently scoped key.");
-        string authenticated = result.GetProperty("cache").GetString()!;
-        Require((authenticated == cache) == (branch == 0), "Cache authentication binds the branch.");
+        bool isCombined = mode == combined;
+        var draft = Payment("exportPsbt", address, amount, mode, coins);
+        var signed = Payment("sign", address, amount, mode, coins);
+        Require(Ok(draft) && Ok(signed) && signed.GetProperty("weight").GetInt32() == expectedWeight &&
+            draft.GetProperty("weight").GetInt32() == expectedWeight &&
+            signed.GetProperty("inputSpending")[0].GetProperty("pathName").GetString() == leaf,
+            $"Export and sign the {mode} path at its exact weight.");
+        var transaction = Transaction.Parse(signed.GetProperty("hex").GetString()!, network);
+        TxOut[] prevouts = [funding.Outputs[0]];
+        byte[][] witness = Pushes(transaction.Inputs[0].WitScript);
+        Require(witness.Select(push => push.Length).SequenceEqual(sizes) &&
+            VerifyInputs(transaction, prevouts, WalletApi.ValidationFlags) &&
+            transaction.Outputs[1].ScriptPubKey == changeScript,
+            $"The interpreter accepts the {mode} witness and change stays on the same wallet.");
+
+        string[] revealed = isCombined ? separate : [single[Array.IndexOf(["schnorr", "p521", "shrincs"], mode)]];
+        Require(single.Concat(separate).All(key => transaction.ToHex().Contains(key) == revealed.Contains(key)),
+            $"The {mode} spend publishes only the keys in its own leaf.");
+
+        var inspected = Call(new { op = "inspect", hex = transaction.ToHex(), prevoutScripts = new[] { prevouts[0].ScriptPubKey.ToHex() } })
+            .GetProperty("inputDetails")[0];
+        Require(inspected.GetProperty("leaf").GetProperty("name").GetString() == leaf &&
+            inspected.GetProperty("witnessRoles").EnumerateArray().Select(role => role.GetString())
+                .SequenceEqual([.. signers.Select(signer => signer + " signature"), "Tapscript", "Control block"]),
+            $"Transaction inspection labels the {mode} witness.");
+
+        string signedBase64 = signed.GetProperty("psbt").GetString()!;
+        Require(Import(signedBase64) is { } imported && Ok(imported) && imported.GetProperty("hex").GetString() == transaction.ToHex(),
+            $"Import the finalized {mode} PSBT.");
+        for (int i = 0; i < signers.Length; i++)
+        {
+            RejectWitness(pushes => { pushes[i][1] ^= 1; return pushes; });
+            RejectWitness(pushes => [.. pushes[..i], .. pushes[(i + 1)..]]);
+            if (i != 0)
+                RejectWitness(pushes => { (pushes[i - 1], pushes[i]) = (pushes[i], pushes[i - 1]); return pushes; });
+        }
+
+        string draftBase64 = draft.GetProperty("psbt").GetString()!;
+        var partials = signers.Select(signer => SignAlone(signer, isCombined)).ToArray();
+        Require(Ok(Import(Combine(partials))), $"Combine one PSBT from each {mode} signer.");
+        for (int i = 0; i < signers.Length; i++)
+        {
+            Require(!Ok(Import(Combine([.. partials[..i], .. partials[(i + 1)..]]))),
+                $"The {mode} path needs its {signers[i]} signature.");
+            var otherKeySet = partials.ToArray();
+            otherKeySet[i] = SignAlone(signers[i], !isCombined);
+            Require(!Ok(Import(Combine(otherKeySet))),
+                $"The other {signers[i]} key cannot sign the {mode} path.");
+        }
+        if (isCombined)
+        {
+            var otherLeaf = PSBT.Parse(draftBase64, network);
+            var input = otherLeaf.Inputs[0];
+            var path = keys.Output(0, 0).GetSpendPath(WalletLeafPolicy.Resolve("schnorr"));
+            using var schnorr = keys.Schnorr(0, 0);
+            input.AddHashcoverPath(path);
+            byte[] signature = input.SignHashcover(path, schnorr).ToBytes();
+            Require(!Ok(Import(otherLeaf.ToBase64())), "Reject a partial signature for a leaf outside the review.");
+            input.FinalizeHashcover(path, [signature], WalletApi.ValidationFlags);
+            Require(VerifyInputs(otherLeaf.ExtractTransaction(), prevouts, WalletApi.ValidationFlags) &&
+                !Ok(Import(otherLeaf.ToBase64())),
+                "A single-key witness is valid on chain and still cannot replace the reviewed all-three path.");
+        }
+        Console.WriteLine($"Canopy {mode}: one input, {expectedWeight} WU, {transaction.GetVirtualSize()} vB.");
+        vectors.Add(new
+        {
+            mode, hex = transaction.ToHex(), vsize = transaction.GetVirtualSize(),
+            inputs = new[] { new { branch = 0, index = 0 } },
+            prevouts = prevouts.Select(output => Convert.ToHexStringLower(output.ToBytes())).ToArray()
+        });
+
+        JsonElement Import(string psbt) => Payment("importPsbt", address, amount, mode, coins, psbt);
+
+        void RejectWitness(Func<byte[][], byte[][]> mutate)
+        {
+            var corrupted = PSBT.Parse(signedBase64, network);
+            corrupted.Inputs[0].FinalScriptWitness = new WitScript(mutate(Pushes(corrupted.Inputs[0].FinalScriptWitness!)));
+            Require(!VerifyInputs(corrupted.ExtractTransaction(), prevouts, WalletApi.ValidationFlags) &&
+                !Ok(Import(corrupted.ToBase64())), $"Reject a corrupt, missing or reordered signature in the {mode} witness.");
+        }
+
+        PSBT SignAlone(string signer, bool separateKeys)
+        {
+            var psbt = PSBT.Parse(draftBase64, network);
+            var path = psbt.Inputs[0].GetHashcoverPaths().Single();
+            using var schnorr = keys.Schnorr(0, 0, separateKeys);
+            using var p521 = keys.P521(0, 0, separateKeys);
+            using var shrincs = keys.Shrincs(0, 0, separateKeys);
+            _ = signer switch
+            {
+                "Schnorr" => psbt.Inputs[0].SignHashcover(path, schnorr).ToBytes(),
+                "P-521" => psbt.Inputs[0].SignHashcover(path, p521).ToBytes(),
+                _ => psbt.Inputs[0].SignHashcover(path, shrincs).ToBytes()
+            };
+            return psbt;
+        }
+
+        string Combine(PSBT[] parts) => parts.Aggregate(PSBT.Parse(draftBase64, network),
+            (total, part) => total.CombineHashcover(part, WalletApi.ValidationFlags)).ToBase64();
     }
+
+    JsonElement Batch(string? cache = null) => Call(new { op = "addresses", branch = 0, start = 0, count = 2, cache });
+    string[] expected = Batch().GetProperty("addresses").EnumerateArray().Select(item => item.GetString()!).ToArray();
+    string cache = Batch().GetProperty("cache").GetString()!;
+    const int entrySize = 2 * (ShrincsPublicKey.Size + P521PublicKey.Size);
+    Require(Convert.FromBase64String(cache).Length == 2 * entrySize + 32, "Canopy caches both key sets for each address.");
+    foreach (int offset in new[] { -1, 0, ShrincsPublicKey.Size, entrySize / 2, entrySize / 2 + ShrincsPublicKey.Size, entrySize })
+    {
+        byte[] bytes = Convert.FromBase64String(cache);
+        if (offset >= 0)
+            bytes[offset] ^= 1;
+        Reopen();
+        var result = Batch(Convert.ToBase64String(bytes));
+        Require(result.GetProperty("addresses").EnumerateArray().Select(item => item.GetString()).SequenceEqual(expected) &&
+            result.GetProperty("cache").GetString() == cache, "An altered cache entry is discarded and derived again.");
+        using var reopened = new SignetKeys(new Mnemonic(words, Wordlist.English));
+        reopened.ImportAddressCache(0, 0, 2, Convert.ToBase64String(bytes));
+        Require(reopened.ExportAddressCache(0, 0, 2) == (offset < 0 ? cache : null),
+            "Only an unaltered cache entry replaces key derivation.");
+    }
+
+    static byte[][] Pushes(WitScript script) =>
+        Enumerable.Range(0, script.PushCount).Select(index => script.GetUnsafePush(index).ToArray()).ToArray();
 }
 
 static string[] Addresses(int branch, int start, int count) =>
     Call(new { op = "addresses", branch, start, count }).GetProperty("addresses").EnumerateArray().Select(a => a.GetString()!).ToArray();
 static JsonElement Payment(string op, string address, long amount, string mode, Funding[] coins, string? psbt = null,
-    bool exactInputs = false, string? changePolicy = null) =>
-    Call(new { op, address, amount, mode, coins, psbt, exactInputs, rate = 2, changeIndex = 1, changePolicy });
+    bool exactInputs = false) =>
+    Call(new { op, address, amount, mode, coins, psbt, exactInputs, rate = 2, changeIndex = 1 });
 static bool VerifyInputs(Transaction transaction, TxOut[] prevouts,
-    ScriptVerify flags = WalletApi.LegacyValidationFlags)
+    ScriptVerify flags = WalletApi.ValidationFlags)
 {
     var validator = transaction.CreateValidator(prevouts);
     validator.ScriptVerify = flags;
@@ -1099,4 +600,21 @@ static void Require(bool expected, string message)
         throw new InvalidOperationException(message);
 }
 
-internal sealed record Funding(string txid, uint vout, long value, uint branch, uint index, string? raw, string? policy = null);
+internal sealed record Funding(string txid, uint vout, long value, uint branch, uint index, string? raw);
+
+internal sealed class TestAllocator : IShrincsState
+{
+    internal Dictionary<ShrincsPublicKey, int> Next { get; } = new();
+    internal int Calls { get; private set; }
+    internal int FailAt { get; set; }
+
+    public int? ReserveLeaf(ShrincsPublicKey publicKey, int leafCount)
+    {
+        Calls++;
+        int next = Next.GetValueOrDefault(publicKey);
+        if (next >= leafCount) return null;
+        Next[publicKey] = next + 1;
+        if (Calls == FailAt) throw new IOException("Test interruption after the durable write.");
+        return next;
+    }
+}

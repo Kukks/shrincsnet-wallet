@@ -29,7 +29,7 @@ await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
 const url = "http://127.0.0.1:" + server.address().port + prefix;
 
 const genesis = "0100000000000000000000000000000000000000000000000000000000000000000000003ba3edfd7a7b12b27ac72c3e67768f617fc81bc3888a51323a9fb8aa4b1e5e4a008f4d5fae77031e8ad22203";
-const activation = "0000002083fd5fc455f8beda229b9aae1b9ef88c7630f82d0c3b996aa6ce84de8601000058315e0dec52fb339ad2bcba83066002d9a6baefe14f9be642885dc5d9fd05f83a8a1c6bae77031ed2113800";
+const activation = "00000020f61eee3b63a380a477a063af32b2bbc97c9ff9f01f2c4225e973988108000000d1b2f5a212d4ffd6b9c659df966e604e6a925b1c18dce56497853012e2805907a1c92b6bae77031ec4440800";
 const tip = "1".repeat(64);
 const txid = "f1".repeat(32);
 const amount = 50_000_000;
@@ -155,11 +155,9 @@ try {
     const text = body => route.fulfill({ body, headers });
     const json = body => route.fulfill({ json: body, headers });
     if (path === "/api/block-height/0") return text(headerHash(genesis));
-    if (path === "/api/block-height/1850") return text(headerHash(activation));
+    if (path === "/api/block-height/1") return text(headerHash(activation));
     if (path === "/api/blocks/tip/hash") return text(tip);
     if (path === "/api/block/" + tip) return json({ id: tip, height: 2040 });
-    if (path === "/api/v1/p2mr/tripwire")
-      return route.fulfill({ status: 404, body: "Cannot GET /api/v1/p2mr/tripwire", headers });
     if (path === "/api/address/" + receivingAddress + "/txs") {
       evidence.rows++;
       return json([{ txid, status: { confirmed: !!height, block_time: 1_798_000_000 },
@@ -171,7 +169,7 @@ try {
   await page.goto(url);
   await page.getByRole("button", { name: "Create test wallet" }).click();
   await page.getByRole("heading", { name: "Wallet overview" }).waitFor();
-  await page.locator("#wallet-profile").getByText("Canopy v4 · Everyday", { exact: true }).waitFor();
+  await page.locator("#wallet-profile").getByText("Hashstone · P2MR", { exact: true }).waitFor();
   await page.getByText("Live · Block 2,040").waitFor({ timeout: 240_000 });
   assert.equal(evidence.subscriptions.size, 40);
   const subscriptionBatches = evidence.batches.filter(batch => batch.every(method => method === "blockchain.scripthash.subscribe"));
